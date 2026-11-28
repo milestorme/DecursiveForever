@@ -1,0 +1,64 @@
+# Decursive Forever — WoW Forever 1.60.1
+
+![Decursive Forever banner](GitHub-Banner.png)
+
+A compact dispel helper for WoW Forever. Decursive Forever displays 20×20 class-colored unit tiles with client-rendered dispellable aura icons, then assigns known cure spells from your active spellbook.
+
+## Features
+
+- Supports party and raid members, with optional friendly pet and focus tiles (up to 81 tiles).
+- Lets you include or exclude pets and friendly focus, prioritize units, and skip units from **Esc → Options → AddOns → Decursive Forever**. Rules can match a character name, class, raid group, or role.
+- Scans the current character's spellbook and refreshes after spell, talent, and pet changes. It also checks the pet spellbook for Warlock's Devour Magic.
+- Uses the Forever/Classic spell registry for Magic, Curse, Poison, Disease, Enemy Magic, and Charmed actions. It selects the strongest known spell for each type; Bleed remains available as a manual override slot.
+- Lets you customize the click combination for each dispel type in **Esc → Options → AddOns → Decursive Forever**.
+- Keeps left-click as a primary known cure when no cure type is assigned to left-click.
+- Includes a draggable minimap icon using the same angle-based placement as ClickLinks: left-click to show or hide the tiles; right-click to open addon options. Its position is saved across reloads and logouts.
+- Includes a small movable grip beside the first tile and layout controls for rows, spacing, direction, scale, and alpha.
+
+## Default dispel clicks
+
+| Dispel type | Default action |
+| --- | --- |
+| Magic | Left click |
+| Curse | Right click |
+| Poison | Middle click |
+| Disease | Shift + left click |
+| Bleed | Shift + right click |
+| Enemy Magic | Ctrl + left click |
+| Charmed | Ctrl + right click |
+
+Each type can be assigned to left, right, or middle click with Shift, Ctrl, or Alt. Set the combinations in the Blizzard AddOns options panel. Changes to secure actions require leaving combat. The options menu prevents assigning one combination to more than one type. Bleed has a click slot for manual spell overrides; the Forever/Classic registry does not provide an automatic bleed-cleansing spell.
+
+## Unit controls
+
+In the same options panel, enable or disable friendly pets and your friendly focus target. Use the priority and skip fields to manage which tiles appear and in what order. Enter comma-separated names or selectors such as `class:PRIEST`, `group:2`, or `role:TANK`. Prioritized matches appear first (the player stays first); skipped matches are omitted. Unit and secure-click changes apply out of combat.
+
+The client restricts access to protected aura details during combat. The addon therefore displays the friendly dispellable aura icon and cure type supplied by the client; it cannot inspect that aura in Lua and switch a secure click action automatically during combat. Enemy Magic and Charmed spells are recognized and mapped, but their situation-specific indicators and filtering are not part of this prototype.
+
+## Commands
+
+- `/df` or `/df toggle` — show or hide the dispel tiles.
+- `/df options` — open the addon options.
+- `/df spells` — print the current cure assignments.
+- `/df rescan` — rescan the spellbook.
+- `/df spell <type> <spell name>` — override one cure type, for example `/df spell DISEASE Purify`.
+- `/df rows 1-20` — set the number of tiles per row.
+- `/df spacing 0-20` — set the gap between tiles.
+- `/df grow up` or `/df grow down` — choose grid growth direction.
+- `/df scale 0.6-1.5` — set the tile group scale.
+- `/df alpha 0.1-1.0` — set the tile group opacity.
+- `/df lock` or `/df unlock` — lock or unlock the movable grip.
+
+## Install
+
+1. Extract the `DecursiveForever` folder from the release ZIP.
+2. Copy it to `World of Warcraft/Interface/AddOns/` in your WoW Forever installation.
+3. Restart the game or use `/reload` and enable **Decursive Forever** from the AddOns list.
+
+## Release contents
+
+- `Logo.tga` — addon-menu and minimap icon.
+- `GitHub-Banner.png` — README and project banner.
+- `changelog.md` — release history.
+
+This release keeps the version at **0.1.5**. It is an early WoW Forever-specific prototype and does not include the original Decursive feature set, profiles, custom affliction filters, alerts, history, or localization.
