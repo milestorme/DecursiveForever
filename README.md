@@ -2,7 +2,7 @@
 
 ![Decursive Forever banner](GitHub-Banner.png)
 
-A compact dispel helper for WoW Forever. Decursive Forever displays 20×20 class-colored unit tiles with client-rendered dispellable aura icons, then assigns known cure spells from your active spellbook.
+A compact dispel helper for WoW Forever. Decursive Forever displays adjustable, class-colored unit tiles, shows Blizzard's dispel-type border on the aura icon, and assigns known cure spells from your active spellbook.
 
 ## Features
 
@@ -11,6 +11,8 @@ A compact dispel helper for WoW Forever. Decursive Forever displays 20×20 class
 - Scans the current character's spellbook and refreshes after spell, talent, and pet changes. It also checks the pet spellbook for Warlock's Devour Magic.
 - Uses the Forever/Classic spell registry for Magic, Curse, Poison, Disease, Enemy Magic, and Charmed actions. It selects the strongest known spell for each type; Bleed remains available as a manual override slot.
 - Lets you customize the click combination for each dispel type in **Esc → Options → AddOns → Decursive Forever**.
+- Defaults to 30-pixel tiles; adjust from 16 to 40 pixels in the same options panel. Existing custom sizes are preserved, while the earlier 20-pixel default migrates to 30. Aura countdown numerals are hidden; Blizzard's dispel-type border marks a dispellable aura.
+- Can play a sound for known Forever curse auras when a curse cure is available. Sound alerts are enabled by default, can be turned off in the options panel, and use a three-second throttle. Registration retries if the client is temporarily restricting aura data.
 - Keeps left-click as a primary known cure when no cure type is assigned to left-click.
 - Includes a draggable minimap icon using the same angle-based placement as ClickLinks: left-click to show or hide the tiles; right-click to open addon options. Its position is saved across reloads and logouts.
 - Includes a small movable grip beside the first tile and layout controls for rows, spacing, direction, scale, and alpha.
@@ -31,9 +33,9 @@ Each type can be assigned to left, right, or middle click with Shift, Ctrl, or A
 
 ## Unit controls
 
-In the same options panel, enable or disable friendly pets and your friendly focus target. Use the priority and skip fields to manage which tiles appear and in what order. Enter comma-separated names or selectors such as `class:PRIEST`, `group:2`, or `role:TANK`. Prioritized matches appear first (the player stays first); skipped matches are omitted. Unit and secure-click changes apply out of combat.
+In the same options panel, enable or disable friendly pets and your friendly focus target. Use the priority and skip fields to manage which tiles appear and in what order. Enter comma-separated names or selectors such as `class:PRIEST`, `group:2`, or `role:TANK`. Prioritized matches appear first (the player stays first); skipped matches are omitted. Tile size, unit, and secure-click changes apply out of combat.
 
-The client restricts access to protected aura details during combat. The addon therefore displays the friendly dispellable aura icon and cure type supplied by the client; it cannot inspect that aura in Lua and switch a secure click action automatically during combat. Enemy Magic and Charmed spells are recognized and mapped, but their situation-specific indicators and filtering are not part of this prototype.
+The client restricts access to protected aura details during combat. The addon therefore relies on Blizzard's aura container and sound-registration APIs instead of reading aura details or attaching scripts to protected aura buttons. Current Forever sound coverage uses known curse spell IDs; Magic, Poison, Disease, and Bleed sound coverage still needs verified spell-ID lists. Tiles cannot safely be hidden dynamically from protected aura state; Blizzard's aura container displays the dispellable aura icon when present. Enemy Magic and Charmed spells are recognized and mapped, but their situation-specific indicators and filtering are not part of this prototype.
 
 ## Commands
 
@@ -54,5 +56,14 @@ The client restricts access to protected aura details during combat. The addon t
 1. Extract the `DecursiveForever` folder from the release ZIP.
 2. Copy it to `World of Warcraft/Interface/AddOns/` in your WoW Forever installation.
 3. Restart the game or use `/reload` and enable **Decursive Forever** from the AddOns list.
+
+## Release contents
+
+- `Logo.tga` — addon-menu and minimap icon.
+- `GitHub-Banner.png` — README and project banner.
+- `changelog.md` — release history.
+- `Sounds/AfflictionAlert.ogg` — the curse alert sound.
+- `Sounds/CurseAuraSpellIDs.lua` — spell IDs used by Blizzard's aura sound registrations.
+- `Sounds/Decursive-GPLv3-LICENSE.txt` — license for the bundled alert sound and derived spell list.
 
 

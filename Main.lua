@@ -1,7 +1,7 @@
 local ADDON_NAME = ...
 
--- Decursive's original micro-unit frames are 20px squares, spaced 3px apart,
--- normally arranged ten across near the upper-right area of the screen.
+-- Decursive's original micro-unit frames are 20px squares. This addon defaults to 30px,
+-- arranged ten across near the upper-right area of the screen.
 local DEFAULTS = {
     shown = true,
     scale = 1,
@@ -10,6 +10,8 @@ local DEFAULTS = {
     y = -150,
     locked = false,
     perRow = 10,
+    tileSize = 30,
+    tileSizeDefaultVersion = 2,
     layoutVersion = 2,
     spacing = 3,
     alpha = 1,
@@ -20,11 +22,12 @@ local DEFAULTS = {
     includeFocus = true,
     priorityList = "",
     skipList = "",
+    soundAlerts = true,
 }
 
 local DEFAULT_MINIMAP_POSITION = 220
 local MAX_UNITS = 81 -- 40 players + up to 40 pets + one focus unit.
-local TILE_SIZE = 20
+local TILE_SIZE = 30
 local GAP = 3
 local rows = {}
 local activeUnitCount = 0
@@ -32,6 +35,14 @@ local container
 local grip
 local initialized = false
 local knownSpellsByType = {}
+local RefreshAuraSoundRegistrations
+local RescanAndApplySpells
+local ScheduleSpellbookRetry
+local spellbookRetryScheduled = false
+local spellbookRetryAttempts = 0
+local pendingSpellScanAnnouncement = false
+local spellbookScanPending = false
+local MAX_SPELLBOOK_RETRIES = 15
 
 -- Spell IDs and types follow Decursive's Forever/Classic spell registry.
 -- A candidate is only used when the player or pet spellbook reports it as known.
@@ -79,6 +90,8 @@ local DEFAULT_DISPEL_KEYS = {
     ENEMYMAGIC = "CTRL_LEFT", CHARMED = "CTRL_RIGHT",
 }
 local DEFAULT_LEFT_PRIORITY = { "MAGIC", "DISEASE", "POISON", "CURSE", "BLEED" }
+local CURSE_AURA_IDS = DecursiveForeverCurseAuraIDs or {}
+DecursiveForeverCurseAuraIDs = nil
 
 local function GetTypeBindings()
     local bindings = {}
@@ -215,6 +228,9 @@ local function DetectCureSpells()
 
     local _, class = UnitClass("player")
     local book = ScanPlayerSpellbook()
+    -- A zero-entry book during login means the client has not populated the
+    -- spellbook API yet. Do not replace a previous valid scan with empty data.
+    if book.count == 0 then return false end
     local selected = {}
     local found = {}
     local foundIDs = {}
@@ -245,6 +261,7 @@ local function DetectCureSpells()
     end
 
     knownSpellsByType = selected
+    if RefreshAuraSoundRegistrations then RefreshAuraSoundRegistrations() end
     return true, class, GetCurrentSpec(), found, book.count, book.relevant
 end
 
@@ -252,6 +269,94 @@ local function GetSpellForType(cureType)
     local override = DecursiveForeverDB.spellOverrides and DecursiveForeverDB.spellOverrides[cureType]
     if override and override ~= "" then return { name = override } end
     return knownSpellsByType[cureType]
+end
+
+local auraSoundHandles = {}
+local validCurseAuraIDs
+local auraSoundRetryScheduled = false
+local ALERT_SOUND_FILE = "Interface\\AddOns\\DecursiveForever\\Sounds\\AfflictionAlert.ogg"
+
+local function ScheduleAuraSoundRetry()
+    if auraSoundRetryScheduled or not C_Timer or not C_Timer.After then return end
+    auraSoundRetryScheduled = true
+    C_Timer.After(5, function()
+        auraSoundRetryScheduled = false
+        if DecursiveForeverDB and DecursiveForeverDB.soundAlerts then
+            RefreshAuraSoundRegistrations()
+        end
+    end)
+end
+
+local function AreAuraDetailsRestricted()
+    return C_Secrets and C_Secrets.ShouldAurasBeSecret
+        and C_Secrets.ShouldAurasBeSecret() or false
+end
+
+RefreshAuraSoundRegistrations = function()
+    if not C_UnitAuras or not C_UnitAuras.AddAuraSound or not C_UnitAuras.RemoveAuraSound
+        or not C_Spell or not C_Spell.DoesSpellExist then
+        return false
+    end
+    if not DecursiveForeverDB.soundAlerts or not GetSpellForType("CURSE") then
+        for key, handle in pairs(auraSoundHandles) do
+            if pcall(C_UnitAuras.RemoveAuraSound, handle) then auraSoundHandles[key] = nil end
+        end
+        return true
+    end
+    if AreAuraDetailsRestricted() then
+        ScheduleAuraSoundRetry()
+        return false
+    end
+
+    if not validCurseAuraIDs or #validCurseAuraIDs == 0 then
+        local ids = {}
+        for _, spellID in ipairs(CURSE_AURA_IDS) do
+            local ok, exists = pcall(C_Spell.DoesSpellExist, spellID)
+            if ok and exists then ids[#ids + 1] = spellID end
+        end
+        if #ids == 0 then
+            ScheduleAuraSoundRetry()
+            return false
+        end
+        validCurseAuraIDs = ids
+    end
+
+    local desired = {}
+    local registrationFailed = false
+    local trigger = Enum and Enum.UnitAuraSoundTrigger and Enum.UnitAuraSoundTrigger.Added or 0
+    for index = 1, activeUnitCount do
+        local unit = rows[index] and rows[index].unit
+        if unit then
+            for _, spellID in ipairs(validCurseAuraIDs) do
+                local key = unit .. ":" .. spellID
+                desired[key] = true
+                if not auraSoundHandles[key] then
+                    local soundInfo = {
+                        unitToken = unit,
+                        spellID = spellID,
+                        soundFileName = ALERT_SOUND_FILE,
+                        outputChannel = "Master",
+                        throttleSeconds = 3,
+                    }
+                    local ok, handle = pcall(C_UnitAuras.AddAuraSound, trigger, soundInfo)
+                    if ok and handle then
+                        auraSoundHandles[key] = handle
+                    else
+                        registrationFailed = true
+                    end
+                end
+            end
+        end
+    end
+
+    for key, handle in pairs(auraSoundHandles) do
+        if not desired[key] then
+            local ok = pcall(C_UnitAuras.RemoveAuraSound, handle)
+            if ok then auraSoundHandles[key] = nil end
+        end
+    end
+    if registrationFailed then ScheduleAuraSoundRetry() end
+    return true
 end
 
 local function GetDefaultLeftSpell()
@@ -299,12 +404,39 @@ local function ConfigureAllTileActions()
     return true
 end
 
-local function RescanAndApplySpells(announce)
+ScheduleSpellbookRetry = function()
+    if spellbookRetryScheduled or not C_Timer or not C_Timer.After then return end
+    if spellbookRetryAttempts >= MAX_SPELLBOOK_RETRIES then
+        if pendingSpellScanAnnouncement then
+            Print("Spellbook data is not ready yet. It will retry after spell changes or combat; use /df rescan to retry manually.")
+            pendingSpellScanAnnouncement = false
+        end
+        return
+    end
+
+    spellbookRetryScheduled = true
+    C_Timer.After(1, function()
+        spellbookRetryScheduled = false
+        if not spellbookScanPending then return end
+        spellbookRetryAttempts = spellbookRetryAttempts + 1
+        RescanAndApplySpells(false, false)
+    end)
+end
+
+RescanAndApplySpells = function(announce, resetRetries)
+    if announce then pendingSpellScanAnnouncement = true end
+    if resetRetries then spellbookRetryAttempts = 0 end
     local success, class, spec, found, scannedCount, relevantSpells = DetectCureSpells()
-    if not success then return false end
+    if not success then
+        spellbookScanPending = true
+        ScheduleSpellbookRetry()
+        return false
+    end
+    spellbookScanPending = false
+    spellbookRetryAttempts = 0
     ConfigureAllTileActions()
 
-    if announce then
+    if pendingSpellScanAnnouncement then
         local details = {}
         for _, spell in ipairs(found or {}) do
             details[#details + 1] = spell.name
@@ -319,6 +451,7 @@ local function RescanAndApplySpells(announce)
             local suffix = #matches > 0 and (" Found related entries: " .. table.concat(matches, ", ") .. ".") or ""
             Print("Detected " .. className .. specName .. "; no supported spells found in spellbook scan (" .. (scannedCount or 0) .. " spells checked)." .. suffix)
         end
+        pendingSpellScanAnnouncement = false
     end
     return true
 end
@@ -331,13 +464,44 @@ local function CreateAuraButton(button)
     icon:SetAllPoints(button)
     button:SetIcon(icon)
 
+    -- Let Blizzard render the dispel-type border as part of the protected aura
+    -- button. Do not attach scripts to this frame: it becomes secret-protected.
+    if button.AddDispelTypeTexture and Enum and Enum.CustomAuraButtonDispelTypeTextureStyle then
+        local dispelBorder = button:CreateTexture(nil, "OVERLAY")
+        dispelBorder:SetAllPoints(button)
+        button:AddDispelTypeTexture(dispelBorder, {
+            showWhenHarmful = true,
+            showWhenHelpful = false,
+            style = Enum.CustomAuraButtonDispelTypeTextureStyle.BorderWithIcon,
+        })
+    end
+
     local cooldown = CreateFrame("Cooldown", nil, button, "CooldownFrameTemplate")
     cooldown:SetAllPoints(button)
     button:SetDurationCooldown(cooldown)
-
-    local count = button:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
-    count:SetPoint("BOTTOMRIGHT", button, "BOTTOMRIGHT", 1, -1)
-    button:SetApplicationCount(count, {})
+    if cooldown.SetHideCountdownNumbers then
+        cooldown:SetHideCountdownNumbers(true)
+    end
+    -- Some Forever builds do not implement SetHideCountdownNumbers. Their
+    -- CooldownFrameTemplate still contains a text region, so hide any text
+    -- regions owned by this cooldown and its child frames as a fallback.
+    local function HideCountdownText(frame)
+        if frame.GetRegions then
+            for _, region in ipairs({ frame:GetRegions() }) do
+                if region and region.IsObjectType and region:IsObjectType("FontString") then
+                    region:SetText("")
+                    region:SetAlpha(0)
+                    region:Hide()
+                end
+            end
+        end
+        if frame.GetChildren then
+            for _, child in ipairs({ frame:GetChildren() }) do
+                HideCountdownText(child)
+            end
+        end
+    end
+    HideCountdownText(cooldown)
 
     local dispelType = button:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     dispelType:SetPoint("TOPLEFT", button, "TOPLEFT", 0, 0)
@@ -345,11 +509,13 @@ local function CreateAuraButton(button)
         showWhenHarmful = true,
         showWhenHelpful = false,
     })
+
 end
 
 local function CreateTile(index)
     local tile = CreateFrame("Button", nil, container, "SecureActionButtonTemplate,BackdropTemplate")
-    tile:SetSize(TILE_SIZE, TILE_SIZE)
+    local tileSize = DecursiveForeverDB.tileSize or TILE_SIZE
+    tile:SetSize(tileSize, tileSize)
     tile:RegisterForClicks("AnyDown", "AnyUp")
     tile:SetAttribute("useOnKeyDown", false)
     tile:SetFrameStrata("MEDIUM")
@@ -371,6 +537,7 @@ local function CreateTile(index)
     aura:SetPoint("CENTER", tile, "CENTER")
     aura:SetSize(16, 16)
     aura:SetUnit("player")
+    aura.tile = tile
     aura:AddAuraGroup("playerDispellable", "HARMFUL|RAID_PLAYER_DISPELLABLE", {
         maxFrameCount = 1,
         initializeFrame = CreateAuraButton,
@@ -380,18 +547,32 @@ local function CreateTile(index)
     tile.index = index
     tile:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetUnit(self.unit or "player")
-        GameTooltip:AddLine("Decursive cure clicks", 0.3, 0.8, 1)
-        local primarySpell, primaryType = GetDefaultLeftSpell()
-        if primarySpell then
-            GameTooltip:AddLine("Left click — primary " .. primaryType .. " cure: " .. primarySpell.name, 1, 0.85, 0.2)
-        end
+        local unit = self.unit or "player"
+        local unitName = UnitName(unit) or "Unit"
+        GameTooltip:AddLine(unitName, 1, 1, 1)
+        GameTooltip:AddLine("Dispel needed: see the marked aura icon", 0.85, 0.85, 0.85)
+
+        local leftAssigned = false
+        local loadedCount = 0
         for _, binding in ipairs(GetTypeBindings()) do
             local spell = GetSpellForType(binding.cureType)
-            if spell then
-                local click = binding.label or (({ ["1"] = "Left", ["2"] = "Right", ["3"] = "Middle" })[binding.button] .. " click")
-                GameTooltip:AddLine(click .. " — " .. binding.cureType .. ": " .. spell.name, 1, 0.85, 0.2)
+            if spell and spell.name then
+                local clickName = binding.label or "Click"
+                GameTooltip:AddLine(clickName .. ": " .. binding.cureType .. " — " .. spell.name, 1, 0.85, 0.2)
+                if binding.choiceID == "LEFT" then leftAssigned = true end
+                loadedCount = loadedCount + 1
             end
+        end
+
+        if not leftAssigned then
+            local primarySpell, primaryType = GetDefaultLeftSpell()
+            if primarySpell then
+                GameTooltip:AddLine("Left click: " .. primaryType .. " — " .. primarySpell.name, 1, 0.85, 0.2)
+                loadedCount = loadedCount + 1
+            end
+        end
+        if loadedCount == 0 then
+            GameTooltip:AddLine("No cure spells loaded", 0.8, 0.8, 0.8)
         end
         GameTooltip:Show()
     end)
@@ -406,6 +587,7 @@ local function CreateTile(index)
 end
 
 local function UpdateTileLayout(activeCount)
+    local tileSize = DecursiveForeverDB.tileSize or TILE_SIZE
     local perRow = math.max(1, math.min(20, DecursiveForeverDB.perRow or 10))
     local spacing = math.max(0, math.min(20, DecursiveForeverDB.spacing or GAP))
     if activeCount ~= nil then activeUnitCount = activeCount end
@@ -418,15 +600,15 @@ local function UpdateTileLayout(activeCount)
         local col = (i - 1) % perRow
         local row = math.floor((i - 1) / perRow)
         if DecursiveForeverDB.growUp then
-            tile:SetPoint("BOTTOMLEFT", container, "BOTTOMLEFT", col * (TILE_SIZE + spacing), row * (TILE_SIZE + spacing))
+            tile:SetPoint("BOTTOMLEFT", container, "BOTTOMLEFT", col * (tileSize + spacing), row * (tileSize + spacing))
         else
-            tile:SetPoint("TOPLEFT", container, "TOPLEFT", col * (TILE_SIZE + spacing), -row * (TILE_SIZE + spacing))
+            tile:SetPoint("TOPLEFT", container, "TOPLEFT", col * (tileSize + spacing), -row * (tileSize + spacing))
         end
         end
     end
 
-    local gridWidth = math.min(perRow, tileCount) * TILE_SIZE + math.max(0, math.min(perRow, tileCount) - 1) * spacing
-    local gridHeight = math.ceil(tileCount / perRow) * TILE_SIZE + math.max(0, math.ceil(tileCount / perRow) - 1) * spacing
+    local gridWidth = math.min(perRow, tileCount) * tileSize + math.max(0, math.min(perRow, tileCount) - 1) * spacing
+    local gridHeight = math.ceil(tileCount / perRow) * tileSize + math.max(0, math.ceil(tileCount / perRow) - 1) * spacing
     container:SetSize(math.max(1, gridWidth), math.max(1, gridHeight))
 end
 
@@ -576,8 +758,13 @@ local function UpdateUnits()
 
             local color = record.class and RAID_CLASS_COLORS[record.class]
             if color then
-                tile:SetBackdropBorderColor(color.r, color.g, color.b, 1)
-                tile.fill:SetColorTexture(color.r * 0.24, color.g * 0.24, color.b * 0.24, 0.95)
+                tile.classColor = { r = color.r, g = color.g, b = color.b }
+            else
+                tile.classColor = nil
+            end
+            if tile.classColor then
+                tile.fill:SetColorTexture(tile.classColor.r * 0.24, tile.classColor.g * 0.24, tile.classColor.b * 0.24, 0.95)
+                tile:SetBackdropBorderColor(tile.classColor.r, tile.classColor.g, tile.classColor.b, 1)
             else
                 tile:SetBackdropBorderColor(0.65, 0.65, 0.65, 0.9)
                 tile.fill:SetColorTexture(0.12, 0.12, 0.12, 0.9)
@@ -590,6 +777,7 @@ local function UpdateUnits()
         end
     end
     UpdateTileLayout(#members)
+    if RefreshAuraSoundRegistrations then RefreshAuraSoundRegistrations() end
 end
 
 local function CreateFrames()
@@ -601,7 +789,7 @@ local function CreateFrames()
 
     -- The small grip stays separate from the 20px secure unit buttons.
     grip = CreateFrame("Button", nil, container, "BackdropTemplate")
-    grip:SetSize(8, 20)
+    grip:SetSize(8, DecursiveForeverDB.tileSize or TILE_SIZE)
     -- Anchor to the first tile, not the container's vertical center. The
     -- container reserves room for all 40 buttons, so a center anchor makes
     -- the grip look detached from the only visible tile in small groups.
@@ -684,6 +872,12 @@ local function RefreshUnitControls()
     controls.skip:SetText(DecursiveForeverDB.skipList or "")
 end
 
+local function RefreshSoundControl()
+    if optionsPanel and optionsPanel.soundControl then
+        optionsPanel.soundControl:SetChecked(DecursiveForeverDB.soundAlerts)
+    end
+end
+
 local function SetUnitToggle(key, value, checkbox)
     if InCombatLockdown() then
         Print("Unit display settings can only be changed out of combat.")
@@ -692,6 +886,16 @@ local function SetUnitToggle(key, value, checkbox)
     end
     DecursiveForeverDB[key] = value and true or false
     UpdateUnits()
+end
+
+local function SetSoundAlerts(value, checkbox)
+    if InCombatLockdown() then
+        Print("Sound alert settings can only be changed out of combat.")
+        checkbox:SetChecked(DecursiveForeverDB.soundAlerts)
+        return
+    end
+    DecursiveForeverDB.soundAlerts = value and true or false
+    if RefreshAuraSoundRegistrations then RefreshAuraSoundRegistrations() end
 end
 
 local function ApplyUnitRules()
@@ -705,6 +909,29 @@ local function ApplyUnitRules()
     DecursiveForeverDB.skipList = Trim(controls.skip:GetText())
     UpdateUnits()
     Print("Unit priority and skip lists updated.")
+end
+
+local function RefreshTileSizeControl()
+    if not optionsPanel or not optionsPanel.tileSizeSlider then return end
+    local size = DecursiveForeverDB.tileSize or TILE_SIZE
+    optionsPanel.tileSizeSlider:SetValue(size)
+    optionsPanel.tileSizeText:SetText("Tile size: " .. size .. " px (16–40)")
+end
+
+local function ApplyTileSize(value)
+    local size = math.max(16, math.min(40, math.floor((value + 1) / 2) * 2))
+    if InCombatLockdown() then
+        Print("Tile size can only be changed out of combat.")
+        RefreshTileSizeControl()
+        return
+    end
+    DecursiveForeverDB.tileSize = size
+    for _, tile in ipairs(rows) do
+        tile:SetSize(size, size)
+    end
+    if grip then grip:SetSize(8, size) end
+    UpdateTileLayout()
+    RefreshTileSizeControl()
 end
 
 local function SetDispelKey(cureType, choiceID)
@@ -724,28 +951,43 @@ local function CreateOptionsPanel()
     optionsPanel.name = "Decursive Forever"
     optionsPanel.keyMenus = {}
     optionsPanel.unitControls = {}
-    optionsPanel:SetSize(640, 760)
+    optionsPanel:SetSize(640, 620)
+    local scrollFrame = CreateFrame("ScrollFrame", "DecursiveForeverOptionsScrollFrame", optionsPanel, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("TOPLEFT", optionsPanel, "TOPLEFT", 8, -8)
+    scrollFrame:SetPoint("BOTTOMRIGHT", optionsPanel, "BOTTOMRIGHT", -28, 8)
+    scrollFrame:EnableMouseWheel(true)
+    local panelContent = CreateFrame("Frame", nil, scrollFrame)
+    panelContent:SetSize(610, 1040)
+    scrollFrame:SetScrollChild(panelContent)
+    local function ScrollOptions(_, delta)
+        local maximum = scrollFrame:GetVerticalScrollRange()
+        local position = scrollFrame:GetVerticalScroll() - delta * 40
+        scrollFrame:SetVerticalScroll(math.max(0, math.min(maximum, position)))
+    end
+    scrollFrame:SetScript("OnMouseWheel", ScrollOptions)
+    panelContent:EnableMouseWheel(true)
+    panelContent:SetScript("OnMouseWheel", ScrollOptions)
 
-    local title = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    local title = panelContent:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 16, -16)
     title:SetText("Decursive Forever")
-    local subtitle = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    local subtitle = panelContent:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
     subtitle:SetText("Choose the click combination used for each dispel type. Changes apply immediately out of combat.")
 
-    local header = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    local header = panelContent:CreateFontString(nil, "ARTWORK", "GameFontNormal")
     header:SetPoint("TOPLEFT", subtitle, "BOTTOMLEFT", 0, -22)
     header:SetText("Dispel type")
-    local keyHeader = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    local keyHeader = panelContent:CreateFontString(nil, "ARTWORK", "GameFontNormal")
     keyHeader:SetPoint("LEFT", header, "LEFT", 220, 0)
     keyHeader:SetText("Click combination")
 
     for index, cureType in ipairs(CURE_TYPES) do
-        local label = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+        local label = panelContent:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
         label:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -10 - (index - 1) * 38)
         label:SetText(cureType)
 
-        local menu = CreateFrame("Frame", "DecursiveForeverKeyMenu" .. cureType, optionsPanel, "UIDropDownMenuTemplate")
+        local menu = CreateFrame("Frame", "DecursiveForeverKeyMenu" .. cureType, panelContent, "UIDropDownMenuTemplate")
         menu:SetPoint("LEFT", label, "LEFT", 188, -2)
         UIDropDownMenu_SetWidth(menu, 180)
         UIDropDownMenu_Initialize(menu, function(self, level)
@@ -768,7 +1010,7 @@ local function CreateOptionsPanel()
         optionsPanel.keyMenus[cureType] = menu
     end
 
-    local reset = CreateFrame("Button", nil, optionsPanel, "UIPanelButtonTemplate")
+    local reset = CreateFrame("Button", nil, panelContent, "UIPanelButtonTemplate")
     reset:SetSize(150, 24)
     reset:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -10 - #CURE_TYPES * 38)
     reset:SetText("Reset click settings")
@@ -782,34 +1024,70 @@ local function CreateOptionsPanel()
         RefreshKeyDropdowns()
     end)
 
-    local note = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    local note = panelContent:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     note:SetPoint("TOPLEFT", reset, "BOTTOMLEFT", 0, -12)
     note:SetText("Left click remains the primary known cure when no cure type is assigned to left click.")
 
-    local unitsHeader = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-    unitsHeader:SetPoint("TOPLEFT", note, "BOTTOMLEFT", 0, -24)
+    local tileSizeText = panelContent:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    tileSizeText:SetPoint("TOPLEFT", note, "BOTTOMLEFT", 0, -16)
+    optionsPanel.tileSizeText = tileSizeText
+    local tileSizeSlider = CreateFrame("Slider", "DecursiveForeverTileSizeSlider", panelContent, "OptionsSliderTemplate")
+    tileSizeSlider:SetSize(240, 16)
+    tileSizeSlider:SetPoint("TOPLEFT", tileSizeText, "BOTTOMLEFT", 0, -12)
+    tileSizeSlider:SetMinMaxValues(16, 40)
+    tileSizeSlider:SetValueStep(2)
+    if tileSizeSlider.SetObeyStepOnDrag then tileSizeSlider:SetObeyStepOnDrag(true) end
+    optionsPanel.tileSizeSlider = tileSizeSlider
+    local tileSizeCombatWarning = false
+    tileSizeSlider:SetScript("OnValueChanged", function(_, value)
+        if InCombatLockdown() then
+            if not tileSizeCombatWarning then
+                Print("Tile size can only be changed out of combat.")
+                tileSizeCombatWarning = true
+            end
+            RefreshTileSizeControl()
+            return
+        end
+        tileSizeCombatWarning = false
+        tileSizeText:SetText("Tile size: " .. math.floor((value + 1) / 2) * 2 .. " px (16–40)")
+        ApplyTileSize(value)
+    end)
+
+    local soundControl = CreateFrame("CheckButton", "DecursiveForeverSoundAlerts", panelContent, "InterfaceOptionsCheckButtonTemplate")
+    soundControl:SetPoint("TOPLEFT", tileSizeSlider, "BOTTOMLEFT", -4, -28)
+    soundControl.Text:SetText("Play a sound when a known curse needs dispelling")
+    soundControl:SetScript("OnClick", function(self) SetSoundAlerts(self:GetChecked(), self) end)
+    optionsPanel.soundControl = soundControl
+    local soundNote = panelContent:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    soundNote:SetPoint("TOPLEFT", soundControl, "BOTTOMLEFT", 4, -2)
+    soundNote:SetWidth(560)
+    soundNote:SetJustifyH("LEFT")
+    soundNote:SetText("Uses Decursive's known Forever curse list. Sound registration refreshes when aura data is available.")
+
+    local unitsHeader = panelContent:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    unitsHeader:SetPoint("TOPLEFT", soundNote, "BOTTOMLEFT", 0, -20)
     unitsHeader:SetText("Unit controls")
-    local unitsHelp = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    local unitsHelp = panelContent:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     unitsHelp:SetPoint("TOPLEFT", unitsHeader, "BOTTOMLEFT", 0, -6)
     unitsHelp:SetText("Choose extra units and prioritize or skip by name, class, group, or role.")
 
-    local pets = CreateFrame("CheckButton", "DecursiveForeverIncludePets", optionsPanel, "InterfaceOptionsCheckButtonTemplate")
+    local pets = CreateFrame("CheckButton", "DecursiveForeverIncludePets", panelContent, "InterfaceOptionsCheckButtonTemplate")
     pets:SetPoint("TOPLEFT", unitsHelp, "BOTTOMLEFT", -4, -10)
     pets.Text:SetText("Include friendly pets")
     pets:SetScript("OnClick", function(self) SetUnitToggle("includePets", self:GetChecked(), self) end)
     optionsPanel.unitControls.pets = pets
 
-    local focus = CreateFrame("CheckButton", "DecursiveForeverIncludeFocus", optionsPanel, "InterfaceOptionsCheckButtonTemplate")
+    local focus = CreateFrame("CheckButton", "DecursiveForeverIncludeFocus", panelContent, "InterfaceOptionsCheckButtonTemplate")
     focus:SetPoint("LEFT", pets, "RIGHT", 180, 0)
     focus.Text:SetText("Include friendly focus")
     focus:SetScript("OnClick", function(self) SetUnitToggle("includeFocus", self:GetChecked(), self) end)
     optionsPanel.unitControls.focus = focus
 
     local function AddRuleField(name, labelText, anchor, controlKey)
-        local label = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+        local label = panelContent:CreateFontString(nil, "ARTWORK", "GameFontNormal")
         label:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 4, -12)
         label:SetText(labelText)
-        local edit = CreateFrame("EditBox", "DecursiveForever" .. name .. "Rules", optionsPanel, "InputBoxTemplate")
+        local edit = CreateFrame("EditBox", "DecursiveForever" .. name .. "Rules", panelContent, "InputBoxTemplate")
         edit:SetAutoFocus(false)
         edit:SetSize(460, 28)
         edit:SetPoint("TOPLEFT", label, "BOTTOMLEFT", 0, -6)
@@ -824,36 +1102,52 @@ local function CreateOptionsPanel()
 
     local priority = AddRuleField("Priority", "Prioritize first (comma-separated)", focus, "priority")
     local skip = AddRuleField("Skip", "Skip these units (comma-separated)", priority, "skip")
-    local rulesHelp = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    local rulesHelp = panelContent:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     rulesHelp:SetPoint("TOPLEFT", skip, "BOTTOMLEFT", 0, -6)
     rulesHelp:SetWidth(580)
     rulesHelp:SetJustifyH("LEFT")
     rulesHelp:SetText("Examples: Alex, Alex-Realm, class:PRIEST, group:2, role:TANK. Separate entries with commas.")
 
-    local applyRules = CreateFrame("Button", nil, optionsPanel, "UIPanelButtonTemplate")
+    local applyRules = CreateFrame("Button", nil, panelContent, "UIPanelButtonTemplate")
     applyRules:SetSize(130, 24)
     applyRules:SetPoint("TOPLEFT", rulesHelp, "BOTTOMLEFT", 0, -10)
     applyRules:SetText("Apply unit lists")
     applyRules:SetScript("OnClick", ApplyUnitRules)
 
-    local unitNote = optionsPanel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    local unitNote = panelContent:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     unitNote:SetPoint("LEFT", applyRules, "RIGHT", 12, 0)
     unitNote:SetText("Unit changes apply out of combat.")
 
     optionsPanel:SetScript("OnShow", function()
         RefreshKeyDropdowns()
         RefreshUnitControls()
+        RefreshTileSizeControl()
+        RefreshSoundControl()
     end)
 
-    if Settings and Settings.RegisterCanvasLayoutCategory then
-        local category = Settings.RegisterCanvasLayoutCategory(optionsPanel, optionsPanel.name)
-        Settings.RegisterAddOnCategory(category)
-        optionsPanel.category = category
-    elseif InterfaceOptions_AddCategory then
-        InterfaceOptions_AddCategory(optionsPanel)
+    local categoryRegistered = false
+    if Settings and type(Settings.RegisterCanvasLayoutCategory) == "function"
+        and type(Settings.RegisterAddOnCategory) == "function" then
+        local ok, category = pcall(Settings.RegisterCanvasLayoutCategory, optionsPanel, optionsPanel.name)
+        if ok and category then
+            local registered = pcall(Settings.RegisterAddOnCategory, category)
+            if registered then
+                optionsPanel.category = category
+                categoryRegistered = true
+            end
+        end
+    end
+    if not categoryRegistered and type(InterfaceOptions_AddCategory) == "function" then
+        local ok = pcall(InterfaceOptions_AddCategory, optionsPanel)
+        categoryRegistered = ok
+    end
+    if not categoryRegistered then
+        Print("The Blizzard options API could not register the Decursive Forever panel.")
     end
     RefreshKeyDropdowns()
     RefreshUnitControls()
+    RefreshTileSizeControl()
+    RefreshSoundControl()
 end
 
 local minimapButton
@@ -1014,6 +1308,7 @@ eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
 eventFrame:RegisterEvent("PLAYER_FOCUS_CHANGED")
 eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 eventFrame:RegisterEvent("SPELLS_CHANGED")
 eventFrame:RegisterEvent("PLAYER_TALENT_UPDATE")
 eventFrame:RegisterEvent("PLAYER_SPECIALIZATION_CHANGED")
@@ -1026,6 +1321,13 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
             DecursiveForeverDB.x = DEFAULTS.x
             DecursiveForeverDB.y = DEFAULTS.y
         end
+        if DecursiveForeverDB.tileSizeDefaultVersion ~= DEFAULTS.tileSizeDefaultVersion then
+            -- Upgrade only the old 20px default; keep any size the user chose.
+            if DecursiveForeverDB.tileSize == nil or DecursiveForeverDB.tileSize == 20 then
+                DecursiveForeverDB.tileSize = DEFAULTS.tileSize
+            end
+            DecursiveForeverDB.tileSizeDefaultVersion = DEFAULTS.tileSizeDefaultVersion
+        end
         for key, value in pairs(DEFAULTS) do
             if DecursiveForeverDB[key] == nil then DecursiveForeverDB[key] = value end
         end
@@ -1033,21 +1335,34 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
         DecursiveForeverDB.dispelKeys = DecursiveForeverDB.dispelKeys or {}
         initialized = true
         RescanAndApplySpells(true)
-        CreateFrames()
-        CreateOptionsPanel()
-        CreateMinimapButton()
+        local framesOK, framesError = pcall(CreateFrames)
+        if not framesOK then
+            Print("The dispel tiles could not be created: " .. tostring(framesError))
+        end
+        local optionsOK, optionsError = pcall(CreateOptionsPanel)
+        if not optionsOK then
+            Print("The options panel could not be created: " .. tostring(optionsError))
+        end
+        local minimapOK, minimapError = pcall(CreateMinimapButton)
+        if not minimapOK then
+            Print("The minimap button could not be created: " .. tostring(minimapError))
+        end
     elseif event == "PLAYER_REGEN_ENABLED" then
-        RescanAndApplySpells(false)
+        RescanAndApplySpells(false, true)
         UpdateUnits()
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        RescanAndApplySpells(false, true)
+        UpdateUnits()
+        if RefreshAuraSoundRegistrations then RefreshAuraSoundRegistrations() end
     elseif event == "GROUP_ROSTER_UPDATE" then
         UpdateUnits()
     elseif event == "PLAYER_FOCUS_CHANGED" then
         UpdateUnits()
     elseif event == "UNIT_PET" then
-        if arg1 == "player" then RescanAndApplySpells(false) end
+        if arg1 == "player" then RescanAndApplySpells(false, true) end
         UpdateUnits()
     elseif event == "SPELLS_CHANGED" or event == "PLAYER_TALENT_UPDATE"
         or (event == "PLAYER_SPECIALIZATION_CHANGED" and (not arg1 or arg1 == "player")) then
-        RescanAndApplySpells(false)
+        RescanAndApplySpells(false, true)
     end
 end)
