@@ -55,10 +55,4 @@ The client restricts access to protected aura details during combat. The addon t
 2. Copy it to `World of Warcraft/Interface/AddOns/` in your WoW Forever installation.
 3. Restart the game or use `/reload` and enable **Decursive Forever** from the AddOns list.
 
-## Release contents
 
-- `Logo.tga` — addon-menu and minimap icon.
-- `GitHub-Banner.png` — README and project banner.
-- `changelog.md` — release history.
-
-This release keeps the version at **0.1.5**. It is an early WoW Forever-specific prototype and does not include the original Decursive feature set, profiles, custom affliction filters, alerts, history, or localization.
