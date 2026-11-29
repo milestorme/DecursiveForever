@@ -92,6 +92,15 @@ local DEFAULT_DISPEL_KEYS = {
 local DEFAULT_LEFT_PRIORITY = { "MAGIC", "DISEASE", "POISON", "CURSE", "BLEED" }
 local CURSE_AURA_IDS = DecursiveForeverCurseAuraIDs or {}
 DecursiveForeverCurseAuraIDs = nil
+local BRIGHT_DISPEL_COLOR = CreateColor and CreateColor(1, 1, 1) or { r = 1, g = 1, b = 1 }
+local BRIGHT_DISPEL_COLOR_MAP = {
+    Magic = BRIGHT_DISPEL_COLOR,
+    Curse = BRIGHT_DISPEL_COLOR,
+    Disease = BRIGHT_DISPEL_COLOR,
+    Poison = BRIGHT_DISPEL_COLOR,
+    Bleed = BRIGHT_DISPEL_COLOR,
+    Enrage = BRIGHT_DISPEL_COLOR,
+}
 
 local function GetTypeBindings()
     local bindings = {}
@@ -456,7 +465,7 @@ RescanAndApplySpells = function(announce, resetRetries)
     return true
 end
 
-local function CreateAuraButton(button)
+local function CreateAuraButton(button, tile)
     button:SetSize(16, 16)
     button:EnableMouse(false)
 
@@ -465,8 +474,28 @@ local function CreateAuraButton(button)
     button:SetIcon(icon)
 
     -- Let Blizzard render the dispel-type border as part of the protected aura
-    -- button. Do not attach scripts to this frame: it becomes secret-protected.
+    -- button. Its native visibility tracking also brightens the parent tile;
+    -- no Lua script is attached to the secret-protected aura button. The
+    -- registered regions must be owned by this aura button, so the highlight
+    -- is a button texture anchored to the parent tile.
     if button.AddDispelTypeTexture and Enum and Enum.CustomAuraButtonDispelTypeTextureStyle then
+        if tile then
+            local tileHighlight = button:CreateTexture(nil, "BACKGROUND", nil, 1)
+            tileHighlight:SetPoint("TOPLEFT", tile, "TOPLEFT", 2, -2)
+            tileHighlight:SetPoint("BOTTOMRIGHT", tile, "BOTTOMRIGHT", -2, 2)
+            tileHighlight:SetTexture("Interface\\Buttons\\WHITE8X8")
+            tileHighlight:SetAlpha(0.48)
+            local style = Enum.CustomAuraButtonDispelTypeTextureStyle
+            if style.PreserveAsset then
+                button:AddDispelTypeTexture(tileHighlight, {
+                    showWhenHarmful = true,
+                    showWhenHelpful = false,
+                    style = style.PreserveAsset,
+                    customDispelColorMap = BRIGHT_DISPEL_COLOR_MAP,
+                })
+            end
+        end
+
         local dispelBorder = button:CreateTexture(nil, "OVERLAY")
         dispelBorder:SetAllPoints(button)
         button:AddDispelTypeTexture(dispelBorder, {
@@ -540,7 +569,7 @@ local function CreateTile(index)
     aura.tile = tile
     aura:AddAuraGroup("playerDispellable", "HARMFUL|RAID_PLAYER_DISPELLABLE", {
         maxFrameCount = 1,
-        initializeFrame = CreateAuraButton,
+        initializeFrame = function(button) CreateAuraButton(button, tile) end,
     })
 
     tile.auraContainer = aura

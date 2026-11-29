@@ -1,6 +1,9 @@
 # Changelog
 
 ## 0.1.6 — Curse alert and taint fix (2026-11-29)
+- Verified in game: the tile brightens when a dispellable aura is present.
+- Fixed the highlight texture ownership required by Blizzard's aura container API.
+- Added a Blizzard-managed bright overlay over the class-colored tile when a dispellable aura is present, without hooking the protected aura button.
 - Changed the default tile size to 30 px and migrated the old 20 px default while preserving customized sizes.
 - Added a retry for sound registration when Blizzard restricts aura data or spell IDs are not yet available.
 - Delayed curse-ID caching until a curse cure is known, preventing an empty login-time spell cache from disabling alerts for the session.
