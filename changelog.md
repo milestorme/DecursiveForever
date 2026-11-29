@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.7 — Compact cure tooltip (2026-11-29)
+- Restore tooltip ownership when the native aura lookup has no renderable debuff, so idle tiles show the unit name and cure bindings without changing the working debuff tooltip or empty-click guard.
+- Suppress cure clicks outside combat when the accessible dispellable-aura query confirms an empty slot; preserve existing actions in combat or when aura state is restricted. Tooltip behavior unchanged.
+- Disabled mouse input on the native aura icon so only the unit tile opens a tooltip.
+- Added a single native-backed tile tooltip fallback that retains Blizzard’s category header while replacing the aura title and description with unit name and cure instructions. No secondary visible tooltip or guessed category.
+- Removed the global aura tooltip post-call and overlapping tooltip routing.
+- Kept the tooltip compact, with distinct cure click rows and no duplicate spell names.
+- Simplified cure rows to show click plus spell name, with duplicate spell names listed only once.
+- Kept the 30 px default tile size, bright dispel overlay, spell scan and retries, saved grip position, and duplicate-name fixes.
+
 ## 0.1.6 — Curse alert and taint fix (2026-11-29)
 - Verified in game: the tile brightens when a dispellable aura is present.
 - Fixed the highlight texture ownership required by Blizzard's aura container API.

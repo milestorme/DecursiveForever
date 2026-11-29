@@ -2,7 +2,7 @@
 ## Title: Decursive Forever
 ## Notes: Compact dispel micro-frames and spellbook detection for WoW Forever 1.60.1.
 ## Author: Milestorme
-## Version: 0.1.6
+## Version: 0.1.7
 ## IconTexture: Interface\AddOns\DecursiveForever\Logo.tga
 ## SavedVariables: DecursiveForeverDB
 

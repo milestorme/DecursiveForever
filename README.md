@@ -11,7 +11,7 @@ A compact dispel helper for WoW Forever. Decursive Forever displays adjustable, 
 - Scans the current character's spellbook and refreshes after spell, talent, and pet changes. It also checks the pet spellbook for Warlock's Devour Magic.
 - Uses the Forever/Classic spell registry for Magic, Curse, Poison, Disease, Enemy Magic, and Charmed actions. It selects the strongest known spell for each type; Bleed remains available as a manual override slot.
 - Lets you customize the click combination for each dispel type in **Esc → Options → AddOns → Decursive Forever**.
-- Defaults to 30-pixel tiles; adjust from 16 to 40 pixels in the same options panel. Existing custom sizes are preserved, while the earlier 20-pixel default migrates to 30. Aura countdown numerals are hidden; Blizzard brightens the class-colored tile and marks the dispellable aura when a cure is needed.
+- Defaults to 30-pixel tiles; adjust from 16 to 40 pixels in the same options panel. Existing custom sizes are preserved, while the earlier 20-pixel default migrates to 30. Aura countdown numerals are hidden; Blizzard brightens the class-colored tile and marks the dispellable aura when a cure is needed. Hover a unit tile for one compact tooltip showing the unit, the active debuff type, and distinct cure spells with their clicks.
 - Can play a sound for known Forever curse auras when a curse cure is available. Sound alerts are enabled by default, can be turned off in the options panel, and use a three-second throttle. Registration retries if the client is temporarily restricting aura data.
 - Keeps left-click as a primary known cure when no cure type is assigned to left-click.
 - Includes a draggable minimap icon using the same angle-based placement as ClickLinks: left-click to show or hide the tiles; right-click to open addon options. Its position is saved across reloads and logouts.
@@ -66,4 +66,4 @@ The client restricts access to protected aura details during combat. The addon t
 - `Sounds/CurseAuraSpellIDs.lua` — spell IDs used by Blizzard's aura sound registrations.
 - `Sounds/Decursive-GPLv3-LICENSE.txt` — license for the bundled alert sound and derived spell list.
 
-This release is **0.1.6**. It is an early WoW Forever-specific prototype. Sound alerts currently cover known curse aura IDs only; the broader Decursive feature set, including complete Magic, Poison, Disease, and Bleed alert coverage, profiles, custom affliction filters, history, and localization, is not included.
+This release is **0.1.7**. It is an early WoW Forever-specific prototype. Sound alerts currently cover known curse aura IDs only; the broader Decursive feature set, including complete Magic, Poison, Disease, and Bleed alert coverage, profiles, custom affliction filters, history, and localization, is not included.

@@ -375,7 +375,176 @@ local function GetDefaultLeftSpell()
     end
 end
 
+local function BuildTooltipCureRows()
+    local clickPriority = {}
+    for index, choice in ipairs(ACTION_CHOICES) do
+        clickPriority[choice.id] = index
+    end
+
+    local curesByName = {}
+    local cureRows = {}
+    local function AddCure(spell, choiceID, label)
+        if not spell or not spell.name then return end
+        local priority = clickPriority[choiceID] or (#ACTION_CHOICES + 1)
+        local row = curesByName[spell.name]
+        if row then
+            if priority < row.priority then
+                row.priority = priority
+                row.label = label
+            end
+            return
+        end
+        row = { name = spell.name, label = label, priority = priority }
+        curesByName[spell.name] = row
+        cureRows[#cureRows + 1] = row
+    end
+
+    local leftAssigned = false
+    for _, binding in ipairs(GetTypeBindings()) do
+        local spell = GetSpellForType(binding.cureType)
+        if spell and spell.name then
+            if binding.choiceID == "LEFT" then leftAssigned = true end
+            AddCure(spell, binding.choiceID, binding.label or "Click")
+        end
+    end
+    if not leftAssigned then
+        AddCure(GetDefaultLeftSpell(), "LEFT", "Left click")
+    end
+
+    table.sort(cureRows, function(left, right)
+        if left.priority == right.priority then return left.name < right.name end
+        return left.priority < right.priority
+    end)
+    return cureRows
+end
+
+local function AddTooltipCureRows(tooltip)
+    for _, row in ipairs(BuildTooltipCureRows()) do
+        tooltip:AddLine(row.label .. ": " .. row.name, 1, 0.85, 0.2)
+    end
+end
+
+-- Read only the dispel category, never the aura title. Keep the data scoped
+-- to this hover so an expired aura or reassigned unit cannot leave stale text.
+local DISPEL_FILTER = "HARMFUL|RAID_PLAYER_DISPELLABLE"
+local function IsRestrictedValue(value)
+    if canaccessvalue then return not canaccessvalue(value) end
+    return issecretvalue and issecretvalue(value) or false
+end
+
+local function ReadTileDebuffType(tile)
+    local unit = tile.unit or "player"
+    if C_UnitAuras and C_UnitAuras.GetDebuffDataByIndex then
+        local ok, value = pcall(function()
+            local aura = C_UnitAuras.GetDebuffDataByIndex(unit, 1, DISPEL_FILTER)
+            if IsRestrictedValue(aura) or not aura then return nil end
+            return aura.dispelName
+        end)
+        if ok then
+            if IsRestrictedValue(value) then return value end
+            if type(value) == "string" and value ~= "" then
+                return _G["DEBUFF_TYPE_" .. value:upper()] or value
+            end
+        end
+    end
+    -- The native aura tooltip has the category in the first line's right
+    -- column. Request its data only; never create or show an aura tooltip.
+    if C_TooltipInfo and C_TooltipInfo.GetUnitDebuff then
+        local ok, value = pcall(function()
+            local data = C_TooltipInfo.GetUnitDebuff(unit, 1, DISPEL_FILTER)
+            return data and data.lines and data.lines[1] and data.lines[1].rightText
+        end)
+        if ok then
+            if IsRestrictedValue(value) then return value end
+            if type(value) == "string" and value ~= "" then
+                for _, category in ipairs({"Magic", "Curse", "Disease", "Poison", "Bleed", "Enrage"}) do
+                    if value == category or value == _G["DEBUFF_TYPE_" .. category:upper()] then return value end
+                end
+            end
+        end
+    end
+    -- Blizzard owns this region; it may be inaccessible under restrictions.
+    local ok, value = pcall(function()
+        return tile.auraButton.decursiveDispelTypeText:GetText()
+    end)
+    if ok then
+        if IsRestrictedValue(value) then return value end
+        if type(value) == "string" and value ~= "" then return value end
+    end
+end
+
+local function AddTileDebuffType(tooltip, tile)
+    local value = ReadTileDebuffType(tile)
+    if IsRestrictedValue(value) then
+        -- Like Decursive, hand display-only text directly to the renderer.
+        -- Never compare, concatenate, format or infer a secret category.
+        pcall(tooltip.AddLine, tooltip, value, 1, 0.85, 0.2)
+    elseif type(value) == "string" and value ~= "" then
+        tooltip:AddLine(value, 1, 0.85, 0.2)
+    end
+end
+
+-- One tooltip, with the native category rendered in place when aura data
+-- is restricted. Never read or copy the native right-hand font string.
+local tileTooltip = CreateFrame("GameTooltip", "DecursiveForeverTileTooltip", UIParent, "GameTooltipTemplate")
+tileTooltip:SetClampedToScreen(true)
+local function SetTileTooltip(tooltip, tile)
+    local unit = tile.unit or "player"
+    local name = UnitName(unit) or "Unit"
+    tooltip:SetOwner(tile, "ANCHOR_RIGHT")
+    tooltip:ClearLines()
+    local value = ReadTileDebuffType(tile)
+    if not IsRestrictedValue(value) and type(value) == "string" and value ~= "" then
+        tooltip:SetText(name, 1, 1, 1)
+        tooltip:AddLine(value, 1, 0.85, 0.2)
+        AddTooltipCureRows(tooltip)
+        tooltip:Show()
+        return
+    end
+    local ok, rendered = pcall(function()
+        tooltip:SetUnitDebuff(unit, 1, DISPEL_FILTER)
+        local count = tooltip:NumLines()
+        if count < 1 then return false end
+        local prefix = tooltip:GetName()
+        local left = _G[prefix .. "TextLeft1"]
+        local right = _G[prefix .. "TextRight1"]
+        if not left or not right then return false end
+        -- Keep Blizzard's category on the right of the header. Replace all
+        -- other native text without inspecting secret text or its visibility.
+        left:SetText(name)
+        left:SetTextColor(1, 1, 1)
+        local rows = BuildTooltipCureRows()
+        for i = 2, count do
+            local l = _G[prefix .. "TextLeft" .. i]
+            local r = _G[prefix .. "TextRight" .. i]
+            local row = rows[i - 1]
+            if l then
+                l:SetText(row and (row.label .. ": " .. row.name) or "")
+                l:SetTextColor(1, 0.85, 0.2)
+                if row then l:Show() else l:Hide() end
+            end
+            if r then r:SetText(""); r:Hide() end
+        end
+        for i = count, #rows do
+            local row = rows[i]
+            tooltip:AddLine(row.label .. ": " .. row.name, 1, 0.85, 0.2)
+        end
+        return true
+    end)
+    if not ok or not rendered then
+        -- A missing aura can reset tooltip ownership. Restore it only
+        -- on this fallback, leaving the successful native category intact.
+        tooltip:SetOwner(tile, "ANCHOR_RIGHT")
+        tooltip:ClearLines()
+        tooltip:SetText(name, 1, 1, 1)
+        AddTileDebuffType(tooltip, tile)
+        AddTooltipCureRows(tooltip)
+    end
+    tooltip:Show()
+end
+
 local function ConfigureTileActions(tile)
+    tile.emptyClickActions = nil
     -- Secure button attributes may only be changed outside combat. Clear each
     -- binding first so spellbook/spec changes cannot leave stale actions.
     for _, binding in ipairs(GetTypeBindings()) do
@@ -467,7 +636,12 @@ end
 
 local function CreateAuraButton(button, tile)
     button:SetSize(16, 16)
+    -- The secure parent tile is the sole mouse/tooltip owner.
     button:EnableMouse(false)
+    if button.SetMouseClickEnabled then button:SetMouseClickEnabled(false) end
+    if button.SetMouseMotionEnabled then button:SetMouseMotionEnabled(false) end
+    tile.auraButton = button
+    button.tile = tile
 
     local icon = button:CreateTexture(nil, "ARTWORK")
     icon:SetAllPoints(button)
@@ -534,11 +708,48 @@ local function CreateAuraButton(button, tile)
 
     local dispelType = button:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     dispelType:SetPoint("TOPLEFT", button, "TOPLEFT", 0, 0)
+    button.decursiveDispelTypeText = dispelType
     button:SetDispelTypeText(dispelType, {
         showWhenHarmful = true,
         showWhenHelpful = false,
     })
 
+end
+
+-- Only suppress an action when the client positively confirms an empty
+-- dispellable-aura slot. Never inspect secret values or mutate protected
+-- attributes in combat. Unknown aura state must leave cures available.
+local function ConfirmNothingToDispel(tile)
+    if not tile.unit or not C_UnitAuras or not C_UnitAuras.GetDebuffDataByIndex then return false end
+    local ok, empty = pcall(function()
+        if AreAuraDetailsRestricted() then return false end
+        local aura = C_UnitAuras.GetDebuffDataByIndex(tile.unit, 1, DISPEL_FILTER)
+        if IsRestrictedValue(aura) then return false end
+        return aura == nil
+    end)
+    return ok and empty == true
+end
+
+local function SuppressEmptyTileClick(tile)
+    if InCombatLockdown() or not ConfirmNothingToDispel(tile) then return end
+    local saved = {}
+    for _, choice in ipairs(ACTION_CHOICES) do
+        local key = choice.modifier .. "type" .. choice.button
+        local action = tile:GetAttribute(key)
+        if action then
+            saved[key] = action
+            tile:SetAttribute(key, nil)
+        end
+    end
+    tile.emptyClickActions = saved
+end
+
+local function RestoreEmptyTileClick(tile)
+    if not tile.emptyClickActions or InCombatLockdown() then return end
+    for key, action in pairs(tile.emptyClickActions) do
+        tile:SetAttribute(key, action)
+    end
+    tile.emptyClickActions = nil
 end
 
 local function CreateTile(index)
@@ -574,38 +785,14 @@ local function CreateTile(index)
 
     tile.auraContainer = aura
     tile.index = index
+    tile:SetScript("PreClick", SuppressEmptyTileClick)
+    tile:SetScript("PostClick", RestoreEmptyTileClick)
     tile:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        local unit = self.unit or "player"
-        local unitName = UnitName(unit) or "Unit"
-        GameTooltip:AddLine(unitName, 1, 1, 1)
-        GameTooltip:AddLine("Dispel needed: see the marked aura icon", 0.85, 0.85, 0.85)
-
-        local leftAssigned = false
-        local loadedCount = 0
-        for _, binding in ipairs(GetTypeBindings()) do
-            local spell = GetSpellForType(binding.cureType)
-            if spell and spell.name then
-                local clickName = binding.label or "Click"
-                GameTooltip:AddLine(clickName .. ": " .. binding.cureType .. " — " .. spell.name, 1, 0.85, 0.2)
-                if binding.choiceID == "LEFT" then leftAssigned = true end
-                loadedCount = loadedCount + 1
-            end
-        end
-
-        if not leftAssigned then
-            local primarySpell, primaryType = GetDefaultLeftSpell()
-            if primarySpell then
-                GameTooltip:AddLine("Left click: " .. primaryType .. " — " .. primarySpell.name, 1, 0.85, 0.2)
-                loadedCount = loadedCount + 1
-            end
-        end
-        if loadedCount == 0 then
-            GameTooltip:AddLine("No cure spells loaded", 0.8, 0.8, 0.8)
-        end
-        GameTooltip:Show()
+        SetTileTooltip(tileTooltip, self)
     end)
-    tile:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    tile:SetScript("OnLeave", function(self)
+        tileTooltip:Hide()
+    end)
     tile:SetScript("OnShow", function(self)
         if self.unit then
             self.auraContainer:SetUnit(self.unit)
