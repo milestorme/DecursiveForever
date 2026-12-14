@@ -35,6 +35,7 @@ local container
 local grip
 local initialized = false
 local knownSpellsByType = {}
+local scannedPlayerSpells = {}
 local RefreshAuraSoundRegistrations
 local RescanAndApplySpells
 local ScheduleSpellbookRetry
@@ -43,6 +44,13 @@ local spellbookRetryAttempts = 0
 local pendingSpellScanAnnouncement = false
 local spellbookScanPending = false
 local MAX_SPELLBOOK_RETRIES = 15
+local RANGE_UPDATE_INTERVAL = 0.5
+local friendlyRangeSpells = {}
+local friendlyRangeByType = {}
+local nativeDispelTypes = {}
+local nativeFilterSignature = ""
+local NATIVE_DISPEL_NAMES = { MAGIC = "Magic", CURSE = "Curse", POISON = "Poison", DISEASE = "Disease", BLEED = "Bleed" }
+local RefreshTileRanges
 
 -- Spell IDs and types follow Decursive's Forever/Classic spell registry.
 -- A candidate is only used when the player or pet spellbook reports it as known.
@@ -101,6 +109,30 @@ local BRIGHT_DISPEL_COLOR_MAP = {
     Bleed = BRIGHT_DISPEL_COLOR,
     Enrage = BRIGHT_DISPEL_COLOR,
 }
+
+-- Repair imported or older settings before compiling any secure actions.
+local function NormalizeKeys()
+    local keys, used, valid = DecursiveForeverDB.dispelKeys, {}, {}
+    for _, choice in ipairs(ACTION_CHOICES) do valid[choice.id] = true end
+    local missing = {}
+    for _, kind in ipairs(CURE_TYPES) do
+        local id = keys[kind] or DEFAULT_DISPEL_KEYS[kind]
+        if valid[id] and not used[id] then
+            used[id] = true
+        else
+            missing[#missing+1] = kind
+        end
+    end
+    for _, kind in ipairs(missing) do
+        local id = DEFAULT_DISPEL_KEYS[kind]
+        if used[id] then
+            for _, choice in ipairs(ACTION_CHOICES) do
+                if not used[choice.id] then id = choice.id; break end
+            end
+        end
+        keys[kind], used[id] = id, true
+    end
+end
 
 local function GetTypeBindings()
     local bindings = {}
@@ -187,6 +219,7 @@ local function FindKnownSpell(candidate, book)
         if name then return { id = candidate.id, name = name, isPet = candidate.pet or false } end
     end
 
+    if candidate.pet then return nil end
     local spellInfo = C_Spell and C_Spell.GetSpellInfo and C_Spell.GetSpellInfo(candidate.id)
     if spellInfo and spellInfo.name then
         found = book.byName[spellInfo.name:lower()]
@@ -232,10 +265,12 @@ local function GetCurrentSpec()
     return name
 end
 
+local lastPetDead
 local function DetectCureSpells()
     if InCombatLockdown() then return false end
 
     local _, class = UnitClass("player")
+    if class == "WARLOCK" then lastPetDead = UnitExists("pet") and UnitIsDead("pet") or false end
     local book = ScanPlayerSpellbook()
     -- A zero-entry book during login means the client has not populated the
     -- spellbook API yet. Do not replace a previous valid scan with empty data.
@@ -251,7 +286,7 @@ local function DetectCureSpells()
             if known then
                 local spell = {
                     id = known.id, name = known.name, priority = candidate.priority,
-                    isPet = known.isPet or candidate.pet or false,
+                    isPet = known.isPet or candidate.pet or false, types = candidate.types,
                 }
                 local normalizedName = known.name:lower()
                 if not foundIDs[known.id] and not foundNames[normalizedName] then
@@ -269,15 +304,30 @@ local function DetectCureSpells()
         end
     end
 
+    scannedPlayerSpells = book.byName
     knownSpellsByType = selected
-    if RefreshAuraSoundRegistrations then RefreshAuraSoundRegistrations() end
     return true, class, GetCurrentSpec(), found, book.count, book.relevant
 end
 
-local function GetSpellForType(cureType)
-    local override = DecursiveForeverDB.spellOverrides and DecursiveForeverDB.spellOverrides[cureType]
-    if override and override ~= "" then return { name = override } end
-    return knownSpellsByType[cureType]
+local function ValidOverride(kind, name)
+    if type(name) ~= "string" or name == "" then return end
+    local known = knownSpellsByType[kind]
+    if known and known.name:lower() == name:lower() then return known end
+    local entry = scannedPlayerSpells[name:lower()]
+    if not entry then return end
+    local _, class = UnitClass("player")
+    for _, candidate in ipairs(CANDIDATES) do
+        if not candidate.pet and (not candidate.class or class == candidate.class)
+            and (candidate.id == entry.id or candidate.names[1]:lower() == entry.name:lower()) then
+            for _, category in ipairs(candidate.types) do
+                if category == kind then return { id = entry.id, name = entry.name, types = candidate.types } end
+            end
+        end
+    end
+end
+
+local function GetSpellForType(kind)
+    return ValidOverride(kind, DecursiveForeverDB.spellOverrides[kind]) or knownSpellsByType[kind]
 end
 
 local auraSoundHandles = {}
@@ -290,7 +340,7 @@ local function ScheduleAuraSoundRetry()
     auraSoundRetryScheduled = true
     C_Timer.After(5, function()
         auraSoundRetryScheduled = false
-        if DecursiveForeverDB and DecursiveForeverDB.soundAlerts then
+        if DecursiveForeverDB and (DecursiveForeverDB.soundAlerts or next(auraSoundHandles)) then
             RefreshAuraSoundRegistrations()
         end
     end)
@@ -301,70 +351,78 @@ local function AreAuraDetailsRestricted()
         and C_Secrets.ShouldAurasBeSecret() or false
 end
 
-RefreshAuraSoundRegistrations = function()
-    if not C_UnitAuras or not C_UnitAuras.AddAuraSound or not C_UnitAuras.RemoveAuraSound
-        or not C_Spell or not C_Spell.DoesSpellExist then
-        return false
-    end
-    if not DecursiveForeverDB.soundAlerts or not GetSpellForType("CURSE") then
-        for key, handle in pairs(auraSoundHandles) do
-            if pcall(C_UnitAuras.RemoveAuraSound, handle) then auraSoundHandles[key] = nil end
-        end
-        return true
-    end
-    if AreAuraDetailsRestricted() then
-        ScheduleAuraSoundRetry()
-        return false
-    end
-
-    if not validCurseAuraIDs or #validCurseAuraIDs == 0 then
-        local ids = {}
-        for _, spellID in ipairs(CURSE_AURA_IDS) do
-            local ok, exists = pcall(C_Spell.DoesSpellExist, spellID)
-            if ok and exists then ids[#ids + 1] = spellID end
-        end
-        if #ids == 0 then
+-- Limit the cost of joining/leaving a raid. Refresh replaces pending work
+-- with the latest roster, so a queued callback never uses an old snapshot.
+local pendingSounds, soundWorkerQueued = {}, false
+local function ProcessSoundBatch()
+    soundWorkerQueued = false
+    for i = 1, 2 do
+        local job = table.remove(pendingSounds)
+        if not job then return end
+        local unit = job.unit
+        local handles = auraSoundHandles[unit] or {}
+        if job.remove then
+            handles.complete = nil
+            for id, handle in pairs(handles) do
+                local ok, result = pcall(C_UnitAuras.RemoveAuraSound, handle)
+                if ok and result ~= false then handles[id] = nil end
+            end
+            if next(handles) == nil then auraSoundHandles[unit] = nil
+            else ScheduleAuraSoundRetry() end
+        elseif AreAuraDetailsRestricted() then
+            wipe(pendingSounds)
             ScheduleAuraSoundRetry()
-            return false
-        end
-        validCurseAuraIDs = ids
-    end
-
-    local desired = {}
-    local registrationFailed = false
-    local trigger = Enum and Enum.UnitAuraSoundTrigger and Enum.UnitAuraSoundTrigger.Added or 0
-    for index = 1, activeUnitCount do
-        local unit = rows[index] and rows[index].unit
-        if unit then
-            for _, spellID in ipairs(validCurseAuraIDs) do
-                local key = unit .. ":" .. spellID
-                desired[key] = true
-                if not auraSoundHandles[key] then
-                    local soundInfo = {
-                        unitToken = unit,
-                        spellID = spellID,
-                        soundFileName = ALERT_SOUND_FILE,
-                        outputChannel = "Master",
-                        throttleSeconds = 3,
-                    }
-                    local ok, handle = pcall(C_UnitAuras.AddAuraSound, trigger, soundInfo)
-                    if ok and handle then
-                        auraSoundHandles[key] = handle
-                    else
-                        registrationFailed = true
-                    end
+            return
+        else
+            local trigger = Enum and Enum.UnitAuraSoundTrigger and Enum.UnitAuraSoundTrigger.Added or 0
+            auraSoundHandles[unit] = handles
+            handles.complete = true
+            for _, id in ipairs(validCurseAuraIDs) do
+                if not handles[id] then
+                    local ok, handle = pcall(C_UnitAuras.AddAuraSound, trigger, {
+                        unitToken = unit, spellID = id, soundFileName = ALERT_SOUND_FILE,
+                        outputChannel = "Master", throttleSeconds = 3,
+                    })
+                    if ok and handle then handles[id] = handle
+                    else handles.complete = nil; ScheduleAuraSoundRetry() end
                 end
             end
         end
     end
+    if #pendingSounds > 0 then
+        soundWorkerQueued = true
+        C_Timer.After(0, ProcessSoundBatch)
+    end
+end
 
-    for key, handle in pairs(auraSoundHandles) do
-        if not desired[key] then
-            local ok = pcall(C_UnitAuras.RemoveAuraSound, handle)
-            if ok then auraSoundHandles[key] = nil end
+RefreshAuraSoundRegistrations = function()
+    wipe(pendingSounds)
+    if not C_UnitAuras or not C_UnitAuras.AddAuraSound or not C_UnitAuras.RemoveAuraSound
+        or not C_Spell or not C_Spell.DoesSpellExist then return false end
+    local desired = {}
+    if activeUnitCount > 0 and DecursiveForeverDB.soundAlerts and GetSpellForType("CURSE") then
+        if not validCurseAuraIDs and not AreAuraDetailsRestricted() then
+            local ids = {}
+            for _, id in ipairs(CURSE_AURA_IDS) do
+                local ok, exists = pcall(C_Spell.DoesSpellExist, id)
+                if ok and exists then ids[#ids+1] = id end
+            end
+            if #ids > 0 then validCurseAuraIDs = ids end
+        end
+        -- Pop from the end so player and party are covered before pets.
+        for i = activeUnitCount, 1, -1 do
+            local unit = rows[i].unit
+            desired[unit] = true
+            if not validCurseAuraIDs then ScheduleAuraSoundRetry()
+            elseif not auraSoundHandles[unit] or not auraSoundHandles[unit].complete then
+                pendingSounds[#pendingSounds+1] = {unit = unit}
+            end
         end
     end
-    if registrationFailed then ScheduleAuraSoundRetry() end
+    for unit in pairs(auraSoundHandles) do
+        if not desired[unit] then pendingSounds[#pendingSounds+1] = {unit = unit, remove = true} end
+    end
+    if not soundWorkerQueued and #pendingSounds > 0 then ProcessSoundBatch() end
     return true
 end
 
@@ -375,210 +433,447 @@ local function GetDefaultLeftSpell()
     end
 end
 
-local function BuildTooltipCureRows()
-    local clickPriority = {}
-    for index, choice in ipairs(ACTION_CHOICES) do
-        clickPriority[choice.id] = index
-    end
-
-    local curesByName = {}
-    local cureRows = {}
-    local function AddCure(spell, choiceID, label)
-        if not spell or not spell.name then return end
-        local priority = clickPriority[choiceID] or (#ACTION_CHOICES + 1)
-        local row = curesByName[spell.name]
-        if row then
-            if priority < row.priority then
-                row.priority = priority
-                row.label = label
-            end
-            return
-        end
-        row = { name = spell.name, label = label, priority = priority }
-        curesByName[spell.name] = row
-        cureRows[#cureRows + 1] = row
-    end
-
-    local leftAssigned = false
-    for _, binding in ipairs(GetTypeBindings()) do
-        local spell = GetSpellForType(binding.cureType)
-        if spell and spell.name then
-            if binding.choiceID == "LEFT" then leftAssigned = true end
-            AddCure(spell, binding.choiceID, binding.label or "Click")
+local function BuildTooltipCureRows(tile)
+    local result, seen = {}, {}
+    for _, choice in ipairs(ACTION_CHOICES) do
+        local key = choice.modifier .. "type" .. choice.button
+        local action = tile.rangeActions and tile.rangeActions[key]
+        if action and tile.macros[key] and not seen[action.spell.name] then
+            seen[action.spell.name] = true
+            result[#result+1] = {name = action.spell.name, label = choice.label}
         end
     end
-    if not leftAssigned then
-        AddCure(GetDefaultLeftSpell(), "LEFT", "Left click")
-    end
-
-    table.sort(cureRows, function(left, right)
-        if left.priority == right.priority then return left.name < right.name end
-        return left.priority < right.priority
-    end)
-    return cureRows
+    return result
 end
 
-local function AddTooltipCureRows(tooltip)
-    for _, row in ipairs(BuildTooltipCureRows()) do
+local function AddTooltipCureRows(tooltip, tile)
+    for _, row in ipairs(BuildTooltipCureRows(tile)) do
         tooltip:AddLine(row.label .. ": " .. row.name, 1, 0.85, 0.2)
     end
 end
 
--- Read only the dispel category, never the aura title. Keep the data scoped
--- to this hover so an expired aura or reassigned unit cannot leave stale text.
+-- Retain the working native dispellable filter and additionally require a
+-- category supported by this character's known cures.
 local DISPEL_FILTER = "HARMFUL|RAID_PLAYER_DISPELLABLE"
 local function IsRestrictedValue(value)
     if canaccessvalue then return not canaccessvalue(value) end
     return issecretvalue and issecretvalue(value) or false
 end
 
-local function ReadTileDebuffType(tile)
-    local unit = tile.unit or "player"
-    if C_UnitAuras and C_UnitAuras.GetDebuffDataByIndex then
-        local ok, value = pcall(function()
-            local aura = C_UnitAuras.GetDebuffDataByIndex(unit, 1, DISPEL_FILTER)
-            if IsRestrictedValue(aura) or not aura then return nil end
-            return aura.dispelName
-        end)
-        if ok then
-            if IsRestrictedValue(value) then return value end
-            if type(value) == "string" and value ~= "" then
-                return _G["DEBUFF_TYPE_" .. value:upper()] or value
-            end
+-- The range API may return nil or a restricted value. Neither means out of
+-- range; never branch on a secret or use a generic 40-yard approximation.
+local function QuerySpellRange(spell, unit)
+    if not spell or not unit then return nil end
+    local ok, result = pcall(function()
+        if spell.isPet then
+            if not spell.rangeSlot or not C_SpellBook or not C_SpellBook.IsSpellBookItemInRange then return nil end
+            return C_SpellBook.IsSpellBookItemInRange(spell.rangeSlot, spell.rangeBank, unit)
         end
-    end
-    -- The native aura tooltip has the category in the first line's right
-    -- column. Request its data only; never create or show an aura tooltip.
-    if C_TooltipInfo and C_TooltipInfo.GetUnitDebuff then
-        local ok, value = pcall(function()
-            local data = C_TooltipInfo.GetUnitDebuff(unit, 1, DISPEL_FILTER)
-            return data and data.lines and data.lines[1] and data.lines[1].rightText
-        end)
-        if ok then
-            if IsRestrictedValue(value) then return value end
-            if type(value) == "string" and value ~= "" then
-                for _, category in ipairs({"Magic", "Curse", "Disease", "Poison", "Bleed", "Enrage"}) do
-                    if value == category or value == _G["DEBUFF_TYPE_" .. category:upper()] then return value end
+        if C_Spell and C_Spell.IsSpellInRange then
+            return C_Spell.IsSpellInRange(spell.name, unit)
+        end
+        if IsSpellInRange then return IsSpellInRange(spell.name, unit) end
+    end)
+    if not ok or IsRestrictedValue(result) then return nil end
+    if result == true or result == 1 then return true end
+    if result == false or result == 0 then return false end
+    return nil
+end
+
+-- Readable path: scan until a matching cure is found, not just slot one.
+-- Unknown/restricted fields must never be treated as a confirmed affliction.
+-- The native candidate filter handles presentation when data is secret.
+local function ReadRangeAura(tile, wantDetails, selectedSpell)
+    if not tile.unit or not C_UnitAuras or not C_UnitAuras.GetAuraDataByIndex then return nil end
+    if #friendlyRangeSpells == 0 then return false end
+    local ok, present, category, auraName = pcall(function()
+        local uncertain = false
+        for index = 1, 255 do
+            if C_Secrets and C_Secrets.ShouldUnitAuraIndexBeSecret then
+                local restricted = C_Secrets.ShouldUnitAuraIndexBeSecret(tile.unit, index, DISPEL_FILTER)
+                if IsRestrictedValue(restricted) or restricted then return nil end
+            end
+            local aura = C_UnitAuras.GetAuraDataByIndex(tile.unit, index, DISPEL_FILTER)
+            if IsRestrictedValue(aura) then return nil end
+            if aura == nil then
+                if uncertain then return nil end
+                return false
+            end
+            local dispelType = aura.dispelName
+            local harmful = aura.isHarmful
+            local helpful = aura.isHelpful
+            if IsRestrictedValue(dispelType) or IsRestrictedValue(harmful) or IsRestrictedValue(helpful) then
+                uncertain = true
+            elseif harmful ~= false and helpful ~= true and type(dispelType) == "string" then
+                local key = dispelType:upper()
+                if friendlyRangeByType[key] and (not selectedSpell or selectedSpell.categories[key]) then
+                    local name
+                    if wantDetails then
+                        local value = aura.name
+                        if not IsRestrictedValue(value) and type(value) == "string" then name = value end
+                    end
+                    return true, key, name
                 end
             end
         end
-    end
-    -- Blizzard owns this region; it may be inaccessible under restrictions.
-    local ok, value = pcall(function()
-        return tile.auraButton.decursiveDispelTypeText:GetText()
+        -- A defensive cap is not proof that there are no curable auras.
+        return nil
     end)
-    if ok then
-        if IsRestrictedValue(value) then return value end
-        if type(value) == "string" and value ~= "" then return value end
+    if ok then return present, category, auraName end
+end
+
+local function GetTileRangeState(tile, category)
+    if not tile.unit or #friendlyRangeSpells == 0 then return nil end
+    local applicable = category and friendlyRangeByType[category]
+    if applicable then
+        local result = QuerySpellRange(applicable, tile.unit)
+        if result == true then return "in" elseif result == false then return "out" end
+        return nil
+    end
+    local inCount, outCount = 0, 0
+    -- Probe distinct spells. Category is cached from the last readable aura
+    -- event, never queried by the range ticker.
+    for _, spell in ipairs(friendlyRangeSpells) do
+        local result = QuerySpellRange(spell, tile.unit)
+        if result == true then inCount = inCount + 1
+        elseif result == false then outCount = outCount + 1 end
+    end
+    if outCount == #friendlyRangeSpells then return "out" end
+    if inCount == #friendlyRangeSpells then return "in" end
+    if outCount == 0 then return nil end
+    return "partial"
+end
+
+local function SetTileRangeState(tile, state, rangeOnly)
+    if tile.rangeState == state and tile.rangeOnly == rangeOnly then return end
+    tile.rangeState, tile.rangeOnly = state, rangeOnly
+    tile.rangeMark:ClearAllPoints()
+    if rangeOnly then
+        tile.rangeMark:SetPoint("TOPRIGHT", tile.rangeOverlay, "TOPRIGHT", -2, -1)
+    else
+        tile.rangeMark:SetPoint("CENTER", tile.rangeOverlay, "CENTER")
+    end
+    if state == "out" then
+        tile.rangeShade:SetAlpha(rangeOnly and 0 or 0.68)
+        tile.rangeMark:SetText("×")
+        tile.rangeMark:SetTextColor(1, 0.28, 0.28)
+        tile.rangeOverlay:SetAlpha(1)
+    elseif state == "partial" then
+        tile.rangeShade:SetAlpha(rangeOnly and 0 or 0.25)
+        tile.rangeMark:SetText("!")
+        tile.rangeMark:SetTextColor(1, 0.76, 0.25)
+        tile.rangeOverlay:SetAlpha(1)
+    else
+        tile.rangeOverlay:SetAlpha(0)
     end
 end
 
-local function AddTileDebuffType(tooltip, tile)
-    local value = ReadTileDebuffType(tile)
-    if IsRestrictedValue(value) then
-        -- Like Decursive, hand display-only text directly to the renderer.
-        -- Never compare, concatenate, format or infer a secret category.
-        pcall(tooltip.AddLine, tooltip, value, 1, 0.85, 0.2)
-    elseif type(value) == "string" and value ~= "" then
-        tooltip:AddLine(value, 1, 0.85, 0.2)
+-- Readable auras: poll only afflicted tiles. Restricted or unavailable
+-- aura data: keep range feedback independent of the protected aura display.
+-- Stagger unknown units across eight buckets (one pass per second).
+local rangeTilesByUnit = {}
+local afflictedRangeTiles = {}
+local unknownBuckets = {{}, {}, {}, {}, {}, {}, {}, {}}
+local unknownCount = 0
+local rangeTicker, fallbackTicker
+local fallbackBucket = 0
+local rangeRefreshQueued = false
+local lastAuraRestriction
+
+local function StopRangeTicker()
+    if rangeTicker then rangeTicker:Cancel(); rangeTicker = nil end
+end
+
+local function StopFallbackTicker()
+    if fallbackTicker then fallbackTicker:Cancel(); fallbackTicker = nil end
+    fallbackBucket = 0
+end
+
+local function RemoveUnknown(tile)
+    local bucket = unknownBuckets[(tile.index - 1) % 8 + 1]
+    if bucket[tile] then
+        bucket[tile] = nil
+        unknownCount = unknownCount - 1
     end
 end
 
--- One tooltip, with the native category rendered in place when aura data
--- is restricted. Never read or copy the native right-hand font string.
+local function ClearRangeTracking()
+    StopRangeTicker()
+    StopFallbackTicker()
+    for tile in pairs(afflictedRangeTiles) do SetTileRangeState(tile, nil) end
+    wipe(afflictedRangeTiles)
+    for _, bucket in ipairs(unknownBuckets) do
+        for tile in pairs(bucket) do SetTileRangeState(tile, nil) end
+        wipe(bucket)
+    end
+    unknownCount = 0
+end
+
+local function RangeContextChanged()
+    if not container or not container:IsShown() then
+        ClearRangeTracking()
+        return true
+    end
+    if AreAuraDetailsRestricted() ~= lastAuraRestriction then
+        RefreshTileRanges()
+        return true
+    end
+    return false
+end
+
+local function RangeTick()
+    if RangeContextChanged() then return end
+    for tile, info in pairs(afflictedRangeTiles) do
+        SetTileRangeState(tile, GetTileRangeState(tile, info.category))
+    end
+end
+
+local function FallbackTick()
+    if RangeContextChanged() then return end
+    fallbackBucket = fallbackBucket % 8 + 1
+    for tile in pairs(unknownBuckets[fallbackBucket]) do
+        SetTileRangeState(tile, GetTileRangeState(tile), true)
+    end
+end
+
+local function SyncRangeTicker()
+    if next(afflictedRangeTiles) == nil then
+        StopRangeTicker()
+    elseif not rangeTicker then
+        rangeTicker = C_Timer.NewTicker(RANGE_UPDATE_INTERVAL, RangeTick)
+    end
+    if unknownCount == 0 then
+        StopFallbackTicker()
+    elseif not fallbackTicker then
+        fallbackTicker = C_Timer.NewTicker(0.125, FallbackTick)
+    end
+end
+
+local function UpdateRangeAura(tile)
+    -- Combat is not itself a reason to skip a readable aura.
+    local present, category = ReadRangeAura(tile)
+    if present == nil then
+        -- Unknown is not empty. Never disable range feedback in battlegrounds.
+        if afflictedRangeTiles[tile] then SetTileRangeState(tile, nil) end
+        afflictedRangeTiles[tile] = nil
+        local bucket = unknownBuckets[(tile.index - 1) % 8 + 1]
+        if not bucket[tile] then
+            bucket[tile] = true
+            unknownCount = unknownCount + 1
+        end
+        return
+    end
+    RemoveUnknown(tile)
+    if present == false then
+        afflictedRangeTiles[tile] = nil
+        SetTileRangeState(tile, nil)
+        return
+    end
+    local previous = afflictedRangeTiles[tile]
+    if not previous or previous.category ~= category then
+        afflictedRangeTiles[tile] = { category = category }
+        SetTileRangeState(tile, GetTileRangeState(tile, category))
+    end
+end
+
+RefreshTileRanges = function()
+    ClearRangeTracking()
+    wipe(rangeTilesByUnit)
+    if not container then return end
+    lastAuraRestriction = AreAuraDetailsRestricted()
+    for i = 1, activeUnitCount do
+        local tile = rows[i]
+        if tile and tile.unit then rangeTilesByUnit[tile.unit] = tile end
+    end
+    if not container:IsShown() or #friendlyRangeSpells == 0 then return end
+    for _, tile in pairs(rangeTilesByUnit) do UpdateRangeAura(tile) end
+    SyncRangeTicker()
+end
+
+local function HandleRangeAuraEvent(unit)
+    if not container or not container:IsShown() or #friendlyRangeSpells == 0 then return end
+    local restricted = AreAuraDetailsRestricted()
+    if restricted ~= lastAuraRestriction then
+        RefreshTileRanges()
+        return
+    end
+    if IsRestrictedValue(unit) or type(unit) ~= "string" then return end
+    local tile = rangeTilesByUnit[unit]
+    if not tile then return end
+    UpdateRangeAura(tile)
+    SyncRangeTicker()
+end
+
+-- Restriction state may not take effect until the event finishes dispatching.
+local function QueueRangeRestrictionRefresh()
+    if rangeRefreshQueued then return end
+    rangeRefreshQueued = true
+    C_Timer.After(0, function()
+        rangeRefreshQueued = false
+        if container then RefreshTileRanges() end
+    end)
+end
+
+local function AddRangeTooltipLine(tooltip, tile)
+    if tile.rangeState == "out" then
+        tooltip:AddLine(tile.rangeOnly and "Unit out of dispel range" or "Out of dispel range", 1, 0.3, 0.3)
+    elseif tile.rangeState == "partial" then
+        tooltip:AddLine("Some cures out of range", 1, 0.76, 0.25)
+    end
+end
+
+-- Only use the matched readable aura, or display-only text from the
+-- native filtered slot. Never ask for the first unfiltered aura in a tooltip.
 local tileTooltip = CreateFrame("GameTooltip", "DecursiveForeverTileTooltip", UIParent, "GameTooltipTemplate")
 tileTooltip:SetClampedToScreen(true)
 local function SetTileTooltip(tooltip, tile)
     local unit = tile.unit or "player"
-    local name = UnitName(unit) or "Unit"
+    local name = UnitName(unit)
+    if IsRestrictedValue(name) or type(name) ~= "string" then name = "Unit" end
     tooltip:SetOwner(tile, "ANCHOR_RIGHT")
     tooltip:ClearLines()
-    local value = ReadTileDebuffType(tile)
-    if not IsRestrictedValue(value) and type(value) == "string" and value ~= "" then
-        tooltip:SetText(name, 1, 1, 1)
-        tooltip:AddLine(value, 1, 0.85, 0.2)
-        AddTooltipCureRows(tooltip)
-        tooltip:Show()
-        return
-    end
-    local ok, rendered = pcall(function()
-        tooltip:SetUnitDebuff(unit, 1, DISPEL_FILTER)
-        local count = tooltip:NumLines()
-        if count < 1 then return false end
-        local prefix = tooltip:GetName()
-        local left = _G[prefix .. "TextLeft1"]
-        local right = _G[prefix .. "TextRight1"]
-        if not left or not right then return false end
-        -- Keep Blizzard's category on the right of the header. Replace all
-        -- other native text without inspecting secret text or its visibility.
-        left:SetText(name)
-        left:SetTextColor(1, 1, 1)
-        local rows = BuildTooltipCureRows()
-        for i = 2, count do
-            local l = _G[prefix .. "TextLeft" .. i]
-            local r = _G[prefix .. "TextRight" .. i]
-            local row = rows[i - 1]
-            if l then
-                l:SetText(row and (row.label .. ": " .. row.name) or "")
-                l:SetTextColor(1, 0.85, 0.2)
-                if row then l:Show() else l:Hide() end
+    tooltip:SetText(name, 1, 1, 1)
+    local present, category, auraName = ReadRangeAura(tile, true)
+    if present then
+        tooltip:AddLine(_G["DEBUFF_TYPE_" .. category] or NATIVE_DISPEL_NAMES[category] or category, 1, 0.85, 0.2)
+        if auraName then tooltip:AddLine(auraName, 1, 1, 1) end
+    elseif present == nil and tile.auraButton then
+        -- Access can be blocked entirely in combat; in that case the native
+        -- tile still shows the filtered aura and the tooltip stays generic.
+        local ok, value = pcall(function()
+            local button = tile.auraButton
+            local visible = button:IsShown()
+            if IsRestrictedValue(visible) or not visible then return nil end
+            return button.decursiveDispelTypeText:GetText()
+        end)
+        if ok then
+            if IsRestrictedValue(value) then
+                pcall(tooltip.AddLine, tooltip, value, 1, 0.85, 0.2)
+            elseif type(value) == "string" and value ~= "" then
+                for key in pairs(friendlyRangeByType) do
+                    if value == NATIVE_DISPEL_NAMES[key] or value == _G["DEBUFF_TYPE_" .. key] then
+                        tooltip:AddLine(value, 1, 0.85, 0.2)
+                        break
+                    end
+                end
             end
-            if r then r:SetText(""); r:Hide() end
         end
-        for i = count, #rows do
-            local row = rows[i]
-            tooltip:AddLine(row.label .. ": " .. row.name, 1, 0.85, 0.2)
-        end
-        return true
-    end)
-    if not ok or not rendered then
-        -- A missing aura can reset tooltip ownership. Restore it only
-        -- on this fallback, leaving the successful native category intact.
-        tooltip:SetOwner(tile, "ANCHOR_RIGHT")
-        tooltip:ClearLines()
-        tooltip:SetText(name, 1, 1, 1)
-        AddTileDebuffType(tooltip, tile)
-        AddTooltipCureRows(tooltip)
     end
+    AddTooltipCureRows(tooltip, tile)
+    AddRangeTooltipLine(tooltip, tile)
     tooltip:Show()
 end
 
-local function ConfigureTileActions(tile)
-    tile.emptyClickActions = nil
-    -- Secure button attributes may only be changed outside combat. Clear each
-    -- binding first so spellbook/spec changes cannot leave stale actions.
-    for _, binding in ipairs(GetTypeBindings()) do
-        local prefix = binding.modifier
-        tile:SetAttribute(prefix .. "type" .. binding.button, nil)
-        tile:SetAttribute(prefix .. "spell" .. binding.button, nil)
-        tile:SetAttribute(prefix .. "macrotext" .. binding.button, nil)
-        local spell = GetSpellForType(binding.cureType)
-        if spell and spell.name then
-            if spell.isPet and tile.unit then
-                tile:SetAttribute(prefix .. "type" .. binding.button, "macro")
-                tile:SetAttribute(prefix .. "macrotext" .. binding.button,
-                    "/cast [@" .. tile.unit .. ",help][@" .. tile.unit .. ",harm] " .. spell.name)
-            else
-                tile:SetAttribute(prefix .. "type" .. binding.button, "spell")
-                tile:SetAttribute(prefix .. "spell" .. binding.button, spell.name)
+-- Compile the same binding plan for every unit, and deduplicate friendly
+-- range probes by actual spell. Hostile-only actions are not friendly cures.
+local function BuildTileActionPlan()
+    NormalizeKeys()
+    local plan, byName = {}, {}
+    friendlyRangeSpells, friendlyRangeByType = {}, {}
+    local function AddAction(key, spell, cureType)
+        if not spell or not spell.name or spell.name:find("[\r\n]") then return end
+        local nameKey = (spell.isPet and "pet:" or "player:") .. spell.name
+        local entry = byName[nameKey]
+        if not entry then
+            entry = { name = spell.name, id = spell.id, isPet = spell.isPet, categories = {} }
+            for _, category in ipairs(spell.types or {}) do
+                if NATIVE_DISPEL_NAMES[category] then entry.categories[category] = true end
             end
+            if spell.isPet and spell.id and C_SpellBook and C_SpellBook.FindSpellBookSlotForSpell then
+                local bank = Enum and Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Pet
+                if bank ~= nil then
+                    local ok, slot = pcall(C_SpellBook.FindSpellBookSlotForSpell, spell.id, bank)
+                    if ok and not IsRestrictedValue(slot) and type(slot) == "number" then
+                        entry.rangeSlot, entry.rangeBank = slot, bank
+                    end
+                end
+            end
+            byName[nameKey] = entry
+        end
+        plan[key] = { spell = entry, cureType = cureType }
+        if cureType == "ENEMYMAGIC" then entry.enemyMagic = true end
+        if cureType ~= "ENEMYMAGIC" and cureType ~= "CHARMED" then
+            if not entry.friendlyRange then
+                entry.friendlyRange = true
+                friendlyRangeSpells[#friendlyRangeSpells + 1] = entry
+            end
+            entry.categories[cureType] = true
+            friendlyRangeByType[cureType] = entry
         end
     end
+    for _, binding in ipairs(GetTypeBindings()) do
+        AddAction(binding.modifier .. "type" .. binding.button, GetSpellForType(binding.cureType), binding.cureType)
+    end
+    if not plan.type1 then
+        local spell, cureType = GetDefaultLeftSpell()
+        AddAction("type1", spell, cureType)
+    end
+    local types, keys = {}, {}
+    for cureType in pairs(friendlyRangeByType) do
+        local name = NATIVE_DISPEL_NAMES[cureType]
+        if name then types[name] = true; keys[#keys + 1] = name end
+    end
+    table.sort(keys)
+    nativeDispelTypes = types
+    nativeFilterSignature = table.concat(keys, "|")
+    return plan
+end
 
-    -- Keep ordinary left-click useful when the character has no magic cure
-    -- (for example, a low-level paladin who only knows Purify for disease and poison).
-    if not tile:GetAttribute("type1") then
-        local spell = GetDefaultLeftSpell()
-        if spell then
-            tile:SetAttribute("type1", "spell")
-            tile:SetAttribute("spell1", spell.name)
+local function ConfigureNativeFilter(tile)
+    if not tile.unit then
+        tile.auraContainer:SetAuraSlotEnabled("playerDispellable", false)
+        tile.nativeFilterSignature = nil
+        return
+    end
+    if tile.nativeFilterSignature == nativeFilterSignature then return end
+    -- Native API handles secret aura categories; no script hooks on aura frames.
+    tile.auraContainer:SetAuraSlotCandidateFilters("playerDispellable", { includeDispelTypes = nativeDispelTypes })
+    tile.auraContainer:SetAuraSlotEnabled("playerDispellable", nativeFilterSignature ~= "")
+    tile.nativeFilterSignature = nativeFilterSignature
+end
+
+local function ConfigureTileActions(tile, plan)
+    if tile.emptyClickActions then
+        for key in pairs(tile.emptyClickActions) do tile.macros[key] = nil end
+        tile.emptyClickActions = nil
+    end
+    tile.rangeActions = plan
+    ConfigureNativeFilter(tile)
+    local macros = tile.macros or {}
+    tile.macros = macros
+    for _, choice in ipairs(ACTION_CHOICES) do
+        local prefix = choice.modifier
+        local key = prefix .. "type" .. choice.button
+        local action = tile.unit and plan[key]
+        local macro
+        if action then
+            local spell, cureType = action.spell, action.cureType
+            local friendly = "[@" .. tile.unit .. ",help,nodead]"
+            local hostile = "[@" .. tile.unit .. ",harm,nodead]"
+            local condition = friendly
+            if cureType == "CHARMED" and spell.id == 7744 then
+                condition = tile.unit == "player" and "[@player,exists,nodead]" or nil
+            elseif spell.isPet or (spell.enemyMagic and spell.friendlyRange) then
+                condition = friendly .. hostile
+            elseif cureType == "ENEMYMAGIC" or cureType == "CHARMED" then
+                condition = hostile
+            end
+            if condition then macro = "/cast " .. condition .. " " .. spell.name end
+        end
+        if macros[key] ~= macro then
+            tile:SetAttribute(prefix .. "macrotext" .. choice.button, macro)
+            tile:SetAttribute(key, macro and "macro" or nil)
+            macros[key] = macro
         end
     end
 end
 
 local function ConfigureAllTileActions()
     if InCombatLockdown() then return false end
-    for _, tile in ipairs(rows) do ConfigureTileActions(tile) end
+    local plan = BuildTileActionPlan()
+    for i = 1, activeUnitCount do ConfigureTileActions(rows[i], plan) end
+    RefreshAuraSoundRegistrations()
+    RefreshTileRanges()
     return true
 end
 
@@ -595,24 +890,24 @@ ScheduleSpellbookRetry = function()
     spellbookRetryScheduled = true
     C_Timer.After(1, function()
         spellbookRetryScheduled = false
-        if not spellbookScanPending then return end
+        if not spellbookScanPending or InCombatLockdown() then return end
         spellbookRetryAttempts = spellbookRetryAttempts + 1
         RescanAndApplySpells(false, false)
     end)
 end
 
-RescanAndApplySpells = function(announce, resetRetries)
+RescanAndApplySpells = function(announce, resetRetries, deferApply)
     if announce then pendingSpellScanAnnouncement = true end
     if resetRetries then spellbookRetryAttempts = 0 end
     local success, class, spec, found, scannedCount, relevantSpells = DetectCureSpells()
     if not success then
         spellbookScanPending = true
-        ScheduleSpellbookRetry()
+        if not InCombatLockdown() then ScheduleSpellbookRetry() end
         return false
     end
     spellbookScanPending = false
     spellbookRetryAttempts = 0
-    ConfigureAllTileActions()
+    if not deferApply then ConfigureAllTileActions() end
 
     if pendingSpellScanAnnouncement then
         local details = {}
@@ -719,29 +1014,29 @@ end
 -- Only suppress an action when the client positively confirms an empty
 -- dispellable-aura slot. Never inspect secret values or mutate protected
 -- attributes in combat. Unknown aura state must leave cures available.
-local function ConfirmNothingToDispel(tile)
-    if not tile.unit or not C_UnitAuras or not C_UnitAuras.GetDebuffDataByIndex then return false end
-    local ok, empty = pcall(function()
-        if AreAuraDetailsRestricted() then return false end
-        local aura = C_UnitAuras.GetDebuffDataByIndex(tile.unit, 1, DISPEL_FILTER)
-        if IsRestrictedValue(aura) then return false end
-        return aura == nil
-    end)
-    return ok and empty == true
-end
-
-local function SuppressEmptyTileClick(tile)
-    if InCombatLockdown() or not ConfirmNothingToDispel(tile) then return end
-    local saved = {}
-    for _, choice in ipairs(ACTION_CHOICES) do
-        local key = choice.modifier .. "type" .. choice.button
-        local action = tile:GetAttribute(key)
-        if action then
-            saved[key] = action
-            tile:SetAttribute(key, nil)
-        end
+local function SuppressEmptyTileClick(tile, button)
+    if InCombatLockdown() then return end
+    local suffix = ({ LeftButton = "1", RightButton = "2", MiddleButton = "3" })[button]
+    local key
+    if suffix then
+        local prefix = (IsAltKeyDown() and "alt-" or "") .. (IsControlKeyDown() and "ctrl-" or "") .. (IsShiftKeyDown() and "shift-" or "")
+        key = prefix .. "type" .. suffix
     end
-    tile.emptyClickActions = saved
+    local action = key and tile.rangeActions and tile.rangeActions[key]
+    if not action or not tile.macros[key] then return end
+    local kind, spell = action.cureType, action.spell
+    local friendly = kind ~= "CHARMED" and spell.friendlyRange
+    if friendly and spell.enemyMagic and UnitCanAttack then
+        local hostile = UnitCanAttack("player", tile.unit)
+        if IsRestrictedValue(hostile) or hostile then friendly = false end
+    end
+    local empty = friendly and ReadRangeAura(tile, false, spell) == false
+    if not empty and QuerySpellRange(spell, tile.unit) ~= false then return end
+    local previous = tile:GetAttribute(key)
+    if previous then
+        tile.emptyClickActions = { [key] = previous }
+        tile:SetAttribute(key, nil)
+    end
 end
 
 local function RestoreEmptyTileClick(tile)
@@ -758,6 +1053,9 @@ local function CreateTile(index)
     tile:SetSize(tileSize, tileSize)
     tile:RegisterForClicks("AnyDown", "AnyUp")
     tile:SetAttribute("useOnKeyDown", false)
+    tile:SetAttribute("checkselfcast", false)
+    tile:SetAttribute("checkfocuscast", false)
+    tile:SetAttribute("checkmouseovercast", false)
     tile:SetFrameStrata("MEDIUM")
     tile:SetClampedToScreen(true)
     tile:SetBackdrop({
@@ -778,12 +1076,31 @@ local function CreateTile(index)
     aura:SetSize(16, 16)
     aura:SetUnit("player")
     aura.tile = tile
-    aura:AddAuraGroup("playerDispellable", "HARMFUL|RAID_PLAYER_DISPELLABLE", {
-        maxFrameCount = 1,
-        initializeFrame = function(button) CreateAuraButton(button, tile) end,
+    aura:AddAuraSlot("playerDispellable", DISPEL_FILTER, {
+        candidateFilters = { includeDispelTypes = nativeDispelTypes },
+        initializeFrame = function(button)
+            button:SetPoint("CENTER", tile, "CENTER")
+            CreateAuraButton(button, tile)
+        end,
     })
+    aura:SetAuraSlotEnabled("playerDispellable", false)
 
     tile.auraContainer = aura
+    -- Independent, non-secure visual layer above the native aura icon.
+    -- No hooks on the protected aura button, no mouse interception.
+    local overlay = CreateFrame("Frame", nil, tile)
+    overlay:SetAllPoints(tile)
+    overlay:SetFrameLevel(tile:GetFrameLevel() + 20)
+    overlay:EnableMouse(false)
+    local shade = overlay:CreateTexture(nil, "OVERLAY")
+    shade:SetPoint("TOPLEFT", tile, "TOPLEFT", 2, -2)
+    shade:SetPoint("BOTTOMRIGHT", tile, "BOTTOMRIGHT", -2, 2)
+    shade:SetColorTexture(0, 0, 0, 1)
+    local mark = overlay:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    mark:SetPoint("CENTER", overlay, "CENTER")
+    mark:SetText("×")
+    tile.rangeOverlay, tile.rangeShade, tile.rangeMark = overlay, shade, mark
+    overlay:SetAlpha(0)
     tile.index = index
     tile:SetScript("PreClick", SuppressEmptyTileClick)
     tile:SetScript("PostClick", RestoreEmptyTileClick)
@@ -884,7 +1201,7 @@ local function GetUnitGroup(unit, raidIndex)
     return IsInGroup() and 1 or nil
 end
 
-local function UpdateUnits()
+local function UpdateUnits(force)
     if not initialized or InCombatLockdown() then return end
 
     local members = {}
@@ -924,9 +1241,20 @@ local function UpdateUnits()
         members[#members + 1] = record
     end
 
-    AddUnit("player", IsInGroup() and 1 or nil, false, false)
     local raid = IsInRaid()
     local memberCount = IsInGroup() and math.min(GetNumGroupMembers(), 40) or 1
+    local playerGroup = IsInGroup() and 1 or nil
+    if raid then
+        local guid = UnitGUID("player")
+        playerGroup = nil
+        for i = 1, memberCount do
+            if guid and UnitGUID("raid" .. i) == guid then
+                playerGroup = GetUnitGroup("raid" .. i, i)
+                break
+            end
+        end
+    end
+    AddUnit("player", playerGroup, false, false)
     if raid then
         for index = 1, memberCount do
             local unit = "raid" .. index
@@ -940,7 +1268,7 @@ local function UpdateUnits()
     end
 
     if DecursiveForeverDB.includePets then
-        AddUnit("pet", IsInGroup() and 1 or nil, true, false)
+        AddUnit("pet", playerGroup, true, false)
         if raid then
             for index = 1, memberCount do
                 local unit = "raidpet" .. index
@@ -964,13 +1292,25 @@ local function UpdateUnits()
         return a.sequence < b.sequence
     end)
 
+    if not force and #members == activeUnitCount then
+        local changed = false
+        for i, member in ipairs(members) do
+            local tile = rows[i]
+            if tile.unit ~= member.unit or tile.memberGUID ~= member.guid or tile.memberClass ~= member.class
+                or tile.emptyClickActions then changed = true; break end
+        end
+        if not changed then return end
+    end
+    local plan = BuildTileActionPlan()
     for index, tile in ipairs(rows) do
         local record = members[index]
         if record then
-            tile.unit = record.unit
-            tile:SetAttribute("unit", record.unit)
-            ConfigureTileActions(tile)
-            tile.auraContainer:SetUnit(record.unit)
+            local changedUnit = tile.unit ~= record.unit
+            tile.unit, tile.memberGUID, tile.memberClass = record.unit, record.guid, record.class
+            if changedUnit then tile:SetAttribute("unit", record.unit) end
+            SetTileRangeState(tile, nil)
+            ConfigureTileActions(tile, plan)
+            if changedUnit then tile.auraContainer:SetUnit(record.unit) end
 
             local color = record.class and RAID_CLASS_COLORS[record.class]
             if color then
@@ -986,13 +1326,16 @@ local function UpdateUnits()
                 tile.fill:SetColorTexture(0.12, 0.12, 0.12, 0.9)
             end
             tile:Show()
-        else
-            tile.unit = nil
+        elseif tile.unit then
+            tile.unit, tile.memberGUID, tile.memberClass = nil, nil, nil
             tile:SetAttribute("unit", nil)
+            ConfigureTileActions(tile, plan)
+            SetTileRangeState(tile, nil)
             tile:Hide()
         end
     end
     UpdateTileLayout(#members)
+    RefreshTileRanges()
     if RefreshAuraSoundRegistrations then RefreshAuraSoundRegistrations() end
 end
 
@@ -1038,6 +1381,7 @@ local function CreateFrames()
 
     for i = 1, MAX_UNITS do
         rows[i] = CreateTile(i)
+        rows[i]:Hide()
     end
     grip:SetPoint("RIGHT", rows[1], "LEFT", 0, 0)
     UpdateTileLayout()
@@ -1047,6 +1391,8 @@ local function CreateFrames()
     container:SetMovable(true)
     container:SetAlpha(DecursiveForeverDB.alpha or 1)
     container:SetShown(DecursiveForeverDB.shown)
+    container:SetScript("OnShow", RefreshTileRanges)
+    container:SetScript("OnHide", ClearRangeTracking)
     UpdateUnits()
 end
 
@@ -1155,6 +1501,13 @@ local function SetDispelKey(cureType, choiceID)
         Print("Dispel click settings can only be changed out of combat.")
         RefreshKeyDropdowns()
         return
+    end
+    for _, binding in ipairs(GetTypeBindings()) do
+        if binding.cureType ~= cureType and binding.choiceID == choiceID then
+            Print("That click is already assigned to " .. binding.cureType .. ".")
+            RefreshKeyDropdowns()
+            return
+        end
     end
     DecursiveForeverDB.dispelKeys[cureType] = choiceID
     ConfigureAllTileActions()
@@ -1396,6 +1749,7 @@ local function CreateMinimapButton()
             if button == "RightButton" then
                 OpenOptions()
             elseif button == "LeftButton" then
+                if InCombatLockdown() then Print("Change visibility outside combat."); return end
                 DecursiveForeverDB.shown = not DecursiveForeverDB.shown
                 container:SetShown(DecursiveForeverDB.shown)
                 grip:SetShown(DecursiveForeverDB.shown)
@@ -1417,6 +1771,7 @@ local function CreateMinimapButton()
 end
 
 local function HandleSlashCommand(message)
+    if not initialized then Print("Dispel tiles will load after combat."); return end
     local cureType, spell = message:match("^spell%s+(%a+)%s+(.+)$")
     if cureType and spell then
         if InCombatLockdown() then
@@ -1426,6 +1781,17 @@ local function HandleSlashCommand(message)
         cureType = cureType:upper()
         if not ({ MAGIC = true, CURSE = true, POISON = true, DISEASE = true, BLEED = true, ENEMYMAGIC = true, CHARMED = true })[cureType] then
             Print("Use one of: MAGIC, CURSE, POISON, DISEASE, BLEED, ENEMYMAGIC, CHARMED.")
+            return
+        end
+        spell = Trim(spell)
+        if spell:lower() == "reset" then
+            DecursiveForeverDB.spellOverrides[cureType] = nil
+            ConfigureAllTileActions()
+            Print("Restored automatic selection for " .. cureType .. ".")
+            return
+        end
+        if not ValidOverride(cureType, spell) then
+            Print("No verified " .. cureType .. " cure named " .. spell .. " in your spellbook.")
             return
         end
         DecursiveForeverDB.spellOverrides[cureType] = spell
@@ -1439,7 +1805,7 @@ local function HandleSlashCommand(message)
         OpenOptions()
         return
     end
-    if InCombatLockdown() and (command == "hide" or command == "show" or command == "toggle"
+    if InCombatLockdown() and (command == "" or command == "hide" or command == "show" or command == "toggle"
         or command:match("^rows%s+") or command:match("^spacing%s+")
         or command == "grow up" or command == "grow down"
         or command:match("^alpha%s+") or command:match("^scale%s+")) then
@@ -1467,13 +1833,11 @@ local function HandleSlashCommand(message)
     elseif command == "rescan" then
         RescanAndApplySpells(true)
     elseif command == "spells" then
-        local primarySpell, primaryType = GetDefaultLeftSpell()
-        if primarySpell then Print("Left click → primary " .. primaryType .. ": " .. primarySpell.name .. ".") end
-        for _, binding in ipairs(GetTypeBindings()) do
-            local spellInfo = GetSpellForType(binding.cureType)
-            if spellInfo then
-                local click = binding.label or (({ ["1"] = "Left", ["2"] = "Right", ["3"] = "Middle" })[binding.button] .. " click")
-                Print(binding.cureType .. " → " .. spellInfo.name .. " (" .. click .. ").")
+        local plan = (rows[1] and rows[1].unit and rows[1].rangeActions) or BuildTileActionPlan()
+        for _, choice in ipairs(ACTION_CHOICES) do
+            local action = plan[choice.modifier .. "type" .. choice.button]
+            if action then
+                Print(action.cureType .. " → " .. action.spell.name .. " (" .. choice.label .. ").")
             end
         end
     elseif command:match("^rows%s+") then
@@ -1519,6 +1883,25 @@ end
 SLASH_DECURSIVEFOREVER1 = "/df"
 SlashCmdList.DECURSIVEFOREVER = HandleSlashCommand
 
+-- Merge events in the same frame, applying secure changes only after lockdown.
+local updateQueued, needsScan, needsUnits = false, false, false
+local function ScheduleUpdate(scan, units)
+    if not initialized then return end
+    needsScan = needsScan or scan
+    needsUnits = needsUnits or units
+    if updateQueued or InCombatLockdown() then return end
+    updateQueued = true
+    C_Timer.After(0, function()
+        updateQueued = false
+        if InCombatLockdown() then return end
+        local rescan, rebuild = needsScan, needsUnits
+        needsScan, needsUnits = false, false
+        if rescan then RescanAndApplySpells(false, true, rebuild) end
+        if rebuild then UpdateUnits(rescan) end
+    end)
+end
+
+local startAfterCombat = false
 local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
@@ -1529,14 +1912,21 @@ eventFrame:RegisterEvent("SPELLS_CHANGED")
 eventFrame:RegisterEvent("PLAYER_TALENT_UPDATE")
 eventFrame:RegisterEvent("PLAYER_SPECIALIZATION_CHANGED")
 eventFrame:RegisterEvent("UNIT_PET")
+eventFrame:RegisterEvent("UNIT_AURA")
+eventFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
+if not C_EventUtils or not C_EventUtils.IsEventValid or C_EventUtils.IsEventValid("ADDON_RESTRICTION_STATE_CHANGED") then
+    eventFrame:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
+end
 eventFrame:SetScript("OnEvent", function(_, event, arg1)
-    if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
+    if (event == "ADDON_LOADED" and arg1 == ADDON_NAME)
+        or (event == "PLAYER_REGEN_ENABLED" and startAfterCombat) then
+        if InCombatLockdown() then startAfterCombat = true; return end
+        startAfterCombat = false
+        local _, class = UnitClass("player")
+        if class == "WARLOCK" then eventFrame:RegisterUnitEvent("UNIT_HEALTH", "pet") end
         DecursiveForeverDB = DecursiveForeverDB or {}
-        if DecursiveForeverDB.layoutVersion ~= DEFAULTS.layoutVersion then
-            DecursiveForeverDB.point = DEFAULTS.point
-            DecursiveForeverDB.x = DEFAULTS.x
-            DecursiveForeverDB.y = DEFAULTS.y
-        end
+        -- Preserve the saved anchor. The defaults below fill missing coordinates.
+        DecursiveForeverDB.layoutVersion = DEFAULTS.layoutVersion
         if DecursiveForeverDB.tileSizeDefaultVersion ~= DEFAULTS.tileSizeDefaultVersion then
             -- Upgrade only the old 20px default; keep any size the user chose.
             if DecursiveForeverDB.tileSize == nil or DecursiveForeverDB.tileSize == 20 then
@@ -1547,10 +1937,11 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
         for key, value in pairs(DEFAULTS) do
             if DecursiveForeverDB[key] == nil then DecursiveForeverDB[key] = value end
         end
-        DecursiveForeverDB.spellOverrides = DecursiveForeverDB.spellOverrides or {}
-        DecursiveForeverDB.dispelKeys = DecursiveForeverDB.dispelKeys or {}
+        if type(DecursiveForeverDB.spellOverrides) ~= "table" then DecursiveForeverDB.spellOverrides = {} end
+        if type(DecursiveForeverDB.dispelKeys) ~= "table" then DecursiveForeverDB.dispelKeys = {} end
+        NormalizeKeys()
         initialized = true
-        RescanAndApplySpells(true)
+        RescanAndApplySpells(true, false, true)
         local framesOK, framesError = pcall(CreateFrames)
         if not framesOK then
             Print("The dispel tiles could not be created: " .. tostring(framesError))
@@ -1563,22 +1954,22 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
         if not minimapOK then
             Print("The minimap button could not be created: " .. tostring(minimapError))
         end
-    elseif event == "PLAYER_REGEN_ENABLED" then
-        RescanAndApplySpells(false, true)
-        UpdateUnits()
-    elseif event == "PLAYER_ENTERING_WORLD" then
-        RescanAndApplySpells(false, true)
-        UpdateUnits()
-        if RefreshAuraSoundRegistrations then RefreshAuraSoundRegistrations() end
-    elseif event == "GROUP_ROSTER_UPDATE" then
-        UpdateUnits()
-    elseif event == "PLAYER_FOCUS_CHANGED" then
-        UpdateUnits()
+    elseif event == "UNIT_AURA" then
+        HandleRangeAuraEvent(arg1) -- never inspect the potentially secret payload
+    elseif event == "ADDON_RESTRICTION_STATE_CHANGED" or event == "PLAYER_REGEN_DISABLED" then
+        if initialized then QueueRangeRestrictionRefresh() end
+    elseif event == "PLAYER_REGEN_ENABLED" or event == "PLAYER_ENTERING_WORLD" then
+        ScheduleUpdate(true, true)
+    elseif event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_FOCUS_CHANGED" then
+        ScheduleUpdate(false, true)
+    elseif event == "UNIT_HEALTH" and arg1 == "pet" then
+        if not InCombatLockdown() and (UnitExists("pet") and UnitIsDead("pet") or false) ~= lastPetDead then
+            ScheduleUpdate(true, false)
+        end
     elseif event == "UNIT_PET" then
-        if arg1 == "player" then RescanAndApplySpells(false, true) end
-        UpdateUnits()
+        ScheduleUpdate(arg1 == "player", true)
     elseif event == "SPELLS_CHANGED" or event == "PLAYER_TALENT_UPDATE"
         or (event == "PLAYER_SPECIALIZATION_CHANGED" and (not arg1 or arg1 == "player")) then
-        RescanAndApplySpells(false, true)
+        ScheduleUpdate(true, false)
     end
 end)
