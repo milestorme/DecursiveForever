@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.8 — Class-specific dispel filtering, range detection and performance improvements (2026-12-14)
+## 0.1.8 — Class-specific dispel filtering and range detection (2026-12-14)
 - Filter the native aura display to harmful dispel categories supported by the character's currently detected cure spells. Unrelated buffs such as Prowl and unsupported dispel types are excluded; for example, Purify displays Disease and Poison, while Cleanse also supports Magic.
 - Apply the same cure-category whitelist to readable aura scans, tooltips and the empty-tile click guard. Scan beyond the first aura to find an applicable affliction.
 - Refresh the native filter alongside spellbook and secure-action updates, including changes to known cures and supported pet spells.
@@ -8,21 +8,6 @@
 - Use explicit unit-targeted secure cast actions without an implicit self-cast fallback. Suppress confirmed out-of-range and empty-tile clicks outside combat while retaining secure combat and battleground casting.
 - Optimize range polling: check readable afflicted units every 500 ms, stop when no readable afflictions remain, and use staggered one-second-per-unit range checks when aura data is unavailable. Stop all range polling when the tile window is hidden and deduplicate probes for shared cure spells.
 - Retain the compact single tooltip, configurable cure bindings, native affliction display, and existing sound alerts.
-
-### Clicks and spell detection
-
-- Outside combat, check all readable debuffs for one the clicked spell can remove. For example, Remove Curse stays inactive when the only debuff is Poison. Keep hostile dispels and charm actions available when there is no friendly debuff.
-- Repair duplicate saved bindings and show the assigned actions in the tooltip and `/df spells`.
-- Accept manual overrides only for known spells registered for that dispel type. Use `/df spell DISEASE reset` to restore automatic selection for Disease. The Bleed slot remains reserved until a verified cure is available.
-- Refresh Devour Magic when a Warlock’s pet dies or revives. Defer secure changes until combat ends.
-
-### Performance and stability
-
-- Combine roster, spellbook and pet updates that arrive in the same frame. Skip unchanged rosters and rewrite only secure actions that have changed.
-- Reuse curse sound registrations and process up to two units per batch when the roster changes. Discard obsolete pending work and retry failed registrations.
-- Disable unused aura slots when the group shrinks.
-- Defer tile creation after a reload in combat and resume pending spellbook scans when combat ends. Block both the minimap toggle and `/df` visibility changes during combat.
-- Use the player’s actual raid subgroup for player and pet priority and skip rules. Preserve the saved tile position when upgrading from an older layout.
 
 ## 0.1.7 — Compact cure tooltip (2026-11-29)
 - Restore tooltip ownership when the native aura lookup has no renderable debuff, so idle tiles show the unit name and cure bindings without changing the working debuff tooltip or empty-click guard.
