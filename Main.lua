@@ -265,10 +265,12 @@ local function GetCurrentSpec()
     return name
 end
 
+local lastPetDead
 local function DetectCureSpells()
     if InCombatLockdown() then return false end
 
     local _, class = UnitClass("player")
+    if class == "WARLOCK" then lastPetDead = UnitExists("pet") and UnitIsDead("pet") or false end
     local book = ScanPlayerSpellbook()
     -- A zero-entry book during login means the client has not populated the
     -- spellbook API yet. Do not replace a previous valid scan with empty data.
@@ -349,21 +351,17 @@ local function AreAuraDetailsRestricted()
         and C_Secrets.ShouldAurasBeSecret() or false
 end
 
-RefreshAuraSoundRegistrations = function()
-    if not C_UnitAuras or not C_UnitAuras.AddAuraSound or not C_UnitAuras.RemoveAuraSound
-        or not C_Spell or not C_Spell.DoesSpellExist then
-        return false
-    end
-    local desired = {}
-    if DecursiveForeverDB.soundAlerts and GetSpellForType("CURSE") then
-        for i = 1, activeUnitCount do
-            local unit = rows[i].unit
-            if unit then desired[unit] = true end
-        end
-    end
-    -- Handles are bound to unit tokens. Keep complete sets across roster changes.
-    for unit, handles in pairs(auraSoundHandles) do
-        if not desired[unit] then
+-- Limit the cost of joining/leaving a raid. Refresh replaces pending work
+-- with the latest roster, so a queued callback never uses an old snapshot.
+local pendingSounds, soundWorkerQueued = {}, false
+local function ProcessSoundBatch()
+    soundWorkerQueued = false
+    for i = 1, 2 do
+        local job = table.remove(pendingSounds)
+        if not job then return end
+        local unit = job.unit
+        local handles = auraSoundHandles[unit] or {}
+        if job.remove then
             handles.complete = nil
             for id, handle in pairs(handles) do
                 local ok, result = pcall(C_UnitAuras.RemoveAuraSound, handle)
@@ -371,45 +369,60 @@ RefreshAuraSoundRegistrations = function()
             end
             if next(handles) == nil then auraSoundHandles[unit] = nil
             else ScheduleAuraSoundRetry() end
-        elseif handles.complete then
-            desired[unit] = nil
-        end
-    end
-    if not next(desired) then return true end
-    if AreAuraDetailsRestricted() then
-        ScheduleAuraSoundRetry()
-        return false
-    end
-
-    if not validCurseAuraIDs or #validCurseAuraIDs == 0 then
-        local ids = {}
-        for _, spellID in ipairs(CURSE_AURA_IDS) do
-            local ok, exists = pcall(C_Spell.DoesSpellExist, spellID)
-            if ok and exists then ids[#ids + 1] = spellID end
-        end
-        if #ids == 0 then
+        elseif AreAuraDetailsRestricted() then
+            wipe(pendingSounds)
             ScheduleAuraSoundRetry()
-            return false
-        end
-        validCurseAuraIDs = ids
-    end
-
-    local trigger = Enum and Enum.UnitAuraSoundTrigger and Enum.UnitAuraSoundTrigger.Added or 0
-    for unit in pairs(desired) do
-        local handles = auraSoundHandles[unit] or {}
-        auraSoundHandles[unit] = handles
-        handles.complete = true
-        for _, id in ipairs(validCurseAuraIDs) do
-            if not handles[id] then
-                local ok, handle = pcall(C_UnitAuras.AddAuraSound, trigger, {
-                    unitToken = unit, spellID = id, soundFileName = ALERT_SOUND_FILE,
-                    outputChannel = "Master", throttleSeconds = 3,
-                })
-                if ok and handle then handles[id] = handle
-                else handles.complete = nil; ScheduleAuraSoundRetry() end
+            return
+        else
+            local trigger = Enum and Enum.UnitAuraSoundTrigger and Enum.UnitAuraSoundTrigger.Added or 0
+            auraSoundHandles[unit] = handles
+            handles.complete = true
+            for _, id in ipairs(validCurseAuraIDs) do
+                if not handles[id] then
+                    local ok, handle = pcall(C_UnitAuras.AddAuraSound, trigger, {
+                        unitToken = unit, spellID = id, soundFileName = ALERT_SOUND_FILE,
+                        outputChannel = "Master", throttleSeconds = 3,
+                    })
+                    if ok and handle then handles[id] = handle
+                    else handles.complete = nil; ScheduleAuraSoundRetry() end
+                end
             end
         end
     end
+    if #pendingSounds > 0 then
+        soundWorkerQueued = true
+        C_Timer.After(0, ProcessSoundBatch)
+    end
+end
+
+RefreshAuraSoundRegistrations = function()
+    wipe(pendingSounds)
+    if not C_UnitAuras or not C_UnitAuras.AddAuraSound or not C_UnitAuras.RemoveAuraSound
+        or not C_Spell or not C_Spell.DoesSpellExist then return false end
+    local desired = {}
+    if activeUnitCount > 0 and DecursiveForeverDB.soundAlerts and GetSpellForType("CURSE") then
+        if not validCurseAuraIDs and not AreAuraDetailsRestricted() then
+            local ids = {}
+            for _, id in ipairs(CURSE_AURA_IDS) do
+                local ok, exists = pcall(C_Spell.DoesSpellExist, id)
+                if ok and exists then ids[#ids+1] = id end
+            end
+            if #ids > 0 then validCurseAuraIDs = ids end
+        end
+        -- Pop from the end so player and party are covered before pets.
+        for i = activeUnitCount, 1, -1 do
+            local unit = rows[i].unit
+            desired[unit] = true
+            if not validCurseAuraIDs then ScheduleAuraSoundRetry()
+            elseif not auraSoundHandles[unit] or not auraSoundHandles[unit].complete then
+                pendingSounds[#pendingSounds+1] = {unit = unit}
+            end
+        end
+    end
+    for unit in pairs(auraSoundHandles) do
+        if not desired[unit] then pendingSounds[#pendingSounds+1] = {unit = unit, remove = true} end
+    end
+    if not soundWorkerQueued and #pendingSounds > 0 then ProcessSoundBatch() end
     return true
 end
 
@@ -807,6 +820,11 @@ local function BuildTileActionPlan()
 end
 
 local function ConfigureNativeFilter(tile)
+    if not tile.unit then
+        tile.auraContainer:SetAuraSlotEnabled("playerDispellable", false)
+        tile.nativeFilterSignature = nil
+        return
+    end
     if tile.nativeFilterSignature == nativeFilterSignature then return end
     -- Native API handles secret aura categories; no script hooks on aura frames.
     tile.auraContainer:SetAuraSlotCandidateFilters("playerDispellable", { includeDispelTypes = nativeDispelTypes })
@@ -872,7 +890,7 @@ ScheduleSpellbookRetry = function()
     spellbookRetryScheduled = true
     C_Timer.After(1, function()
         spellbookRetryScheduled = false
-        if not spellbookScanPending then return end
+        if not spellbookScanPending or InCombatLockdown() then return end
         spellbookRetryAttempts = spellbookRetryAttempts + 1
         RescanAndApplySpells(false, false)
     end)
@@ -884,7 +902,7 @@ RescanAndApplySpells = function(announce, resetRetries, deferApply)
     local success, class, spec, found, scannedCount, relevantSpells = DetectCureSpells()
     if not success then
         spellbookScanPending = true
-        ScheduleSpellbookRetry()
+        if not InCombatLockdown() then ScheduleSpellbookRetry() end
         return false
     end
     spellbookScanPending = false
@@ -1065,8 +1083,7 @@ local function CreateTile(index)
             CreateAuraButton(button, tile)
         end,
     })
-    aura:SetAuraSlotEnabled("playerDispellable", nativeFilterSignature ~= "")
-    tile.nativeFilterSignature = nativeFilterSignature
+    aura:SetAuraSlotEnabled("playerDispellable", false)
 
     tile.auraContainer = aura
     -- Independent, non-secure visual layer above the native aura icon.
@@ -1754,6 +1771,7 @@ local function CreateMinimapButton()
 end
 
 local function HandleSlashCommand(message)
+    if not initialized then Print("Dispel tiles will load after combat."); return end
     local cureType, spell = message:match("^spell%s+(%a+)%s+(.+)$")
     if cureType and spell then
         if InCombatLockdown() then
@@ -1883,6 +1901,7 @@ local function ScheduleUpdate(scan, units)
     end)
 end
 
+local startAfterCombat = false
 local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
@@ -1899,7 +1918,12 @@ if not C_EventUtils or not C_EventUtils.IsEventValid or C_EventUtils.IsEventVali
     eventFrame:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
 end
 eventFrame:SetScript("OnEvent", function(_, event, arg1)
-    if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
+    if (event == "ADDON_LOADED" and arg1 == ADDON_NAME)
+        or (event == "PLAYER_REGEN_ENABLED" and startAfterCombat) then
+        if InCombatLockdown() then startAfterCombat = true; return end
+        startAfterCombat = false
+        local _, class = UnitClass("player")
+        if class == "WARLOCK" then eventFrame:RegisterUnitEvent("UNIT_HEALTH", "pet") end
         DecursiveForeverDB = DecursiveForeverDB or {}
         -- Preserve the saved anchor. The defaults below fill missing coordinates.
         DecursiveForeverDB.layoutVersion = DEFAULTS.layoutVersion
@@ -1938,6 +1962,10 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
         ScheduleUpdate(true, true)
     elseif event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_FOCUS_CHANGED" then
         ScheduleUpdate(false, true)
+    elseif event == "UNIT_HEALTH" and arg1 == "pet" then
+        if not InCombatLockdown() and (UnitExists("pet") and UnitIsDead("pet") or false) ~= lastPetDead then
+            ScheduleUpdate(true, false)
+        end
     elseif event == "UNIT_PET" then
         ScheduleUpdate(arg1 == "player", true)
     elseif event == "SPELLS_CHANGED" or event == "PLAYER_TALENT_UPDATE"
