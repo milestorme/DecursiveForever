@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.9 — Danders Frames sync and layout controls (2026-12-31)
+
+**Command change** — Use `/dcf options` or `/decursiveforever options`. DecursiveForever no longer registers `/df`, leaving it available for Danders Frames.
+
+### Danders Frames sync
+
+- Automatically match visible party and raid positions when Danders Frames is installed. Auto is enabled by default. Turn it off under **Layout & Sorting** to use manual settings.
+- Follow changes to orientation, visibility, sorting and profiles. Layout changes made in combat apply after combat ends.
+- Keep your tile size, spacing, window position and Skip rules. Fall back to manual layout if player frames are missing, duplicated or overlapping.
+- Wrap extra pets and friendly focus tiles below the player grid to keep narrow layouts shorter.
+
+### Manual layout and filters
+
+- Sort by roster order, name, role or raid group. Keep yourself first or last, or choose Normal to follow the selected order.
+- Choose horizontal or vertical fill, growth direction, reverse order, tiles per row or column, and spacing.
+- Align the Priority and Skip fields and add **List help** with examples for names, classes, groups and roles.
+
+### Fixes and performance
+
+- Prevent repeated updates when the options panel refreshes the tile size slider.
+- Dismiss outdated tooltips when tiles are reassigned and hide the move handle when all units are skipped.
+- Confirm when `/dcf rescan` is queued until combat ends.
+- Combine rapid layout changes into one refresh, skip unnecessary manual sorting during sync and release temporary roster data sooner.
+
 ## 0.1.8 — Class-specific dispel filtering, range detection and performance improvements (2026-12-14)
 - Filter the native aura display to harmful dispel categories supported by the character's currently detected cure spells. Unrelated buffs such as Prowl and unsupported dispel types are excluded; for example, Purify displays Disease and Poison, while Cleanse also supports Magic.
 - Apply the same cure-category whitelist to readable aura scans, tooltips and the empty-tile click guard. Scan beyond the first aura to find an applicable affliction.

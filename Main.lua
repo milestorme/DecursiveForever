@@ -9,6 +9,11 @@ local DEFAULTS = {
     x = -260,
     y = -150,
     locked = false,
+    syncDanders = true,
+    sortMode = "Roster",
+    playerPosition = "First",
+    vertical = false,
+    reverseOrder = false,
     perRow = 10,
     tileSize = 30,
     tileSizeDefaultVersion = 2,
@@ -881,7 +886,7 @@ ScheduleSpellbookRetry = function()
     if spellbookRetryScheduled or not C_Timer or not C_Timer.After then return end
     if spellbookRetryAttempts >= MAX_SPELLBOOK_RETRIES then
         if pendingSpellScanAnnouncement then
-            Print("Spellbook data is not ready yet. It will retry after spell changes or combat; use /df rescan to retry manually.")
+            Print("Spellbook data is not ready yet. It will retry after spell changes or combat; use /dcf rescan to retry manually.")
             pendingSpellScanAnnouncement = false
         end
         return
@@ -1119,6 +1124,65 @@ local function CreateTile(index)
     return tile
 end
 
+-- Read the public DandersFrames API only during out-of-combat roster work.
+-- Compress screen coordinates to tile cells, retaining gaps in partial groups.
+local syncedGrid
+local function ReadDandersGrid(members)
+    local points, seen, extras = {}, {}, {}
+    for _, frame in ipairs(DandersFrames_GetAllFrames()) do
+        if frame:IsVisible() then
+            local unit = frame.unit or frame:GetAttribute("unit")
+            local guid = unit and UnitGUID(unit)
+            if guid then
+                local x, y = frame:GetCenter()
+                local scale = frame:GetEffectiveScale()
+                if not x or not y or not scale then return end
+                if seen[guid] then return end -- transitional duplicate headers
+                seen[guid] = {x = x * scale, y = -y * scale}
+            end
+        end
+    end
+    for _, member in ipairs(members) do
+        local point = seen[member.guid]
+        if member.isPet or member.isFocus then
+            extras[#extras + 1] = member
+        elseif not point then
+            -- Incomplete or hidden headers must never drop a dispel target.
+            return
+        else
+            point.member = member
+            points[#points + 1] = point
+        end
+    end
+    if #points == 0 then return end
+    local function AssignAxis(axis)
+        table.sort(points, function(a,b) return a[axis] < b[axis] end)
+        local count, last = 0, nil
+        for _, point in ipairs(points) do
+            local value = point[axis]
+            if not last or value - last > 2 then
+                count, last = count + 1, value
+            end
+            point[axis] = count - 1
+        end
+        return count
+    end
+    local width, height = AssignAxis("x"), AssignAxis("y")
+    local cells = {}
+    for _, point in ipairs(points) do
+        local index = point.y * width + point.x
+        if cells[index] then return end
+        cells[index] = true
+    end
+    table.sort(points, function(a,b) return a.y * width + a.x < b.y * width + b.x end)
+    -- Keep a narrow player column intact, but wrap extras separately.
+    local wrap = math.min(#extras, math.max(width, math.min(20, DecursiveForeverDB.perRow or 10)))
+    for i, member in ipairs(extras) do
+        points[#points + 1] = {member = member, x = (i-1) % wrap, y = height + math.floor((i-1)/wrap)}
+    end
+    return {points = points, width = math.max(width, wrap), height = height + (wrap > 0 and math.ceil(#extras / wrap) or 0)}
+end
+
 local function UpdateTileLayout(activeCount)
     local tileSize = DecursiveForeverDB.tileSize or TILE_SIZE
     local perRow = math.max(1, math.min(20, DecursiveForeverDB.perRow or 10))
@@ -1132,7 +1196,11 @@ local function UpdateTileLayout(activeCount)
         tile:ClearAllPoints()
         local col = (i - 1) % perRow
         local row = math.floor((i - 1) / perRow)
-        if DecursiveForeverDB.growUp then
+        if DecursiveForeverDB.vertical then col, row = row, col end
+        if syncedGrid then
+            local point = syncedGrid.points[i]
+            tile:SetPoint("TOPLEFT", container, "TOPLEFT", point.x * (tileSize + spacing), -point.y * (tileSize + spacing))
+        elseif DecursiveForeverDB.growUp then
             tile:SetPoint("BOTTOMLEFT", container, "BOTTOMLEFT", col * (tileSize + spacing), row * (tileSize + spacing))
         else
             tile:SetPoint("TOPLEFT", container, "TOPLEFT", col * (tileSize + spacing), -row * (tileSize + spacing))
@@ -1142,7 +1210,13 @@ local function UpdateTileLayout(activeCount)
 
     local gridWidth = math.min(perRow, tileCount) * tileSize + math.max(0, math.min(perRow, tileCount) - 1) * spacing
     local gridHeight = math.ceil(tileCount / perRow) * tileSize + math.max(0, math.ceil(tileCount / perRow) - 1) * spacing
+    if DecursiveForeverDB.vertical then gridWidth, gridHeight = gridHeight, gridWidth end
+    if syncedGrid then
+        gridWidth = syncedGrid.width * (tileSize + spacing) - spacing
+        gridHeight = syncedGrid.height * (tileSize + spacing) - spacing
+    end
     container:SetSize(math.max(1, gridWidth), math.max(1, gridHeight))
+    if grip then grip:SetShown(tileCount > 0 and DecursiveForeverDB.shown) end
 end
 
 local function Trim(text)
@@ -1201,9 +1275,11 @@ local function GetUnitGroup(unit, raidIndex)
     return IsInGroup() and 1 or nil
 end
 
+local roleOrder = { TANK = 1, HEALER = 2, DAMAGER = 3 }
 local function UpdateUnits(force)
-    if not initialized or InCombatLockdown() then return end
+    if not initialized or InCombatLockdown() or not container or #rows < MAX_UNITS then return end
 
+    local db = DecursiveForeverDB
     local members = {}
     local seen = {}
     local sequence = 0
@@ -1224,6 +1300,10 @@ local function UpdateUnits(force)
             class = class, group = group, role = role, isPet = isPet or false,
             isFocus = isFocus or false, sequence = sequence,
         }
+        if db.sortMode == "Name" then record.sortKey = displayName:lower()
+        elseif db.sortMode == "Role" then record.sortKey = roleOrder[role] or 4
+        elseif db.sortMode == "Raid group" then record.sortKey = group or 99
+        else record.sortKey = 0 end
         for _, rule in ipairs(skipRules) do
             if UnitMatchesRule(record, rule) then
                 seen[key] = true
@@ -1254,11 +1334,15 @@ local function UpdateUnits(force)
             end
         end
     end
-    AddUnit("player", playerGroup, false, false)
+    -- In normal mode preserve the player's actual raid index.
+    if not raid or db.playerPosition ~= "Normal" then
+        AddUnit("player", playerGroup, false, false)
+    end
     if raid then
         for index = 1, memberCount do
             local unit = "raid" .. index
-            AddUnit(unit, GetUnitGroup(unit, index), false, false)
+            local isSelf = db.playerPosition == "Normal" and UnitIsUnit(unit, "player")
+            AddUnit(isSelf and "player" or unit, GetUnitGroup(unit, index), false, false)
         end
     else
         for index = 1, memberCount - 1 do
@@ -1285,13 +1369,38 @@ local function UpdateUnits(force)
         AddUnit("focus", nil, false, true)
     end
 
-    table.sort(members, function(a, b)
-        if a.unit == "player" then return b.unit ~= "player" end
-        if b.unit == "player" then return false end
+    local function ManualOrder(a, b)
+        if db.playerPosition ~= "Normal" and a.unit ~= b.unit then
+            if a.unit == "player" then return db.playerPosition == "First" end
+            if b.unit == "player" then return db.playerPosition == "Last" end
+        end
+        if db.reverseOrder then a, b = b, a end
         if a.priority ~= b.priority then return a.priority < b.priority end
+        if a.sortKey ~= b.sortKey then return a.sortKey < b.sortKey end
         return a.sequence < b.sequence
-    end)
+    end
 
+    local grid
+    if db.syncDanders and type(DandersFrames_GetAllFrames) == "function" then
+        local ok, result = pcall(ReadDandersGrid, members)
+        if ok then grid = result end
+    end
+    if grid then
+        for i, point in ipairs(grid.points) do
+            members[i] = point.member
+            point.member = nil
+        end
+    else
+        table.sort(members, ManualOrder)
+    end
+    local layoutChanged = (grid == nil) ~= (syncedGrid == nil)
+    if grid and syncedGrid then
+        for i, point in ipairs(grid.points) do
+            local old = syncedGrid.points[i]
+            if not old or old.x ~= point.x or old.y ~= point.y then layoutChanged = true; break end
+        end
+    end
+    syncedGrid = grid
     if not force and #members == activeUnitCount then
         local changed = false
         for i, member in ipairs(members) do
@@ -1299,8 +1408,13 @@ local function UpdateUnits(force)
             if tile.unit ~= member.unit or tile.memberGUID ~= member.guid or tile.memberClass ~= member.class
                 or tile.emptyClickActions then changed = true; break end
         end
-        if not changed then return end
+        if not changed then
+            if layoutChanged then UpdateTileLayout() end
+            return
+        end
     end
+    -- A stationary mouse does not fire OnEnter when its tile is rebound.
+    if tileTooltip:IsShown() then tileTooltip:Hide() end
     local plan = BuildTileActionPlan()
     for index, tile in ipairs(rows) do
         local record = members[index]
@@ -1374,7 +1488,7 @@ local function CreateFrames()
     grip:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText("Decursive micro-frame position")
-        GameTooltip:AddLine("Drag to move. /df lock to lock.", 1, 1, 1)
+        GameTooltip:AddLine("Drag to move. /dcf lock to lock.", 1, 1, 1)
         GameTooltip:Show()
     end)
     grip:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1476,7 +1590,11 @@ end
 local function RefreshTileSizeControl()
     if not optionsPanel or not optionsPanel.tileSizeSlider then return end
     local size = DecursiveForeverDB.tileSize or TILE_SIZE
-    optionsPanel.tileSizeSlider:SetValue(size)
+    if optionsPanel.tileSizeSlider:GetValue() ~= size then
+        optionsPanel.settingSize = true
+        optionsPanel.tileSizeSlider:SetValue(size)
+        optionsPanel.settingSize = false
+    end
     optionsPanel.tileSizeText:SetText("Tile size: " .. size .. " px (16–40)")
 end
 
@@ -1526,7 +1644,7 @@ local function CreateOptionsPanel()
     scrollFrame:SetPoint("BOTTOMRIGHT", optionsPanel, "BOTTOMRIGHT", -28, 8)
     scrollFrame:EnableMouseWheel(true)
     local panelContent = CreateFrame("Frame", nil, scrollFrame)
-    panelContent:SetSize(610, 1040)
+    panelContent:SetSize(610, 1340)
     scrollFrame:SetScrollChild(panelContent)
     local function ScrollOptions(_, delta)
         local maximum = scrollFrame:GetVerticalScrollRange()
@@ -1609,6 +1727,7 @@ local function CreateOptionsPanel()
     optionsPanel.tileSizeSlider = tileSizeSlider
     local tileSizeCombatWarning = false
     tileSizeSlider:SetScript("OnValueChanged", function(_, value)
+        if optionsPanel.settingSize then return end
         if InCombatLockdown() then
             if not tileSizeCombatWarning then
                 Print("Tile size can only be changed out of combat.")
@@ -1669,13 +1788,13 @@ local function CreateOptionsPanel()
         return edit
     end
 
-    local priority = AddRuleField("Priority", "Prioritize first (comma-separated)", focus, "priority")
+    local priority = AddRuleField("Priority", "Prioritize first (comma-separated)", pets, "priority")
     local skip = AddRuleField("Skip", "Skip these units (comma-separated)", priority, "skip")
     local rulesHelp = panelContent:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     rulesHelp:SetPoint("TOPLEFT", skip, "BOTTOMLEFT", 0, -6)
-    rulesHelp:SetWidth(580)
+    rulesHelp:SetWidth(460)
     rulesHelp:SetJustifyH("LEFT")
-    rulesHelp:SetText("Examples: Alex, Alex-Realm, class:PRIEST, group:2, role:TANK. Separate entries with commas.")
+    rulesHelp:SetText("Example: role:TANK, role:HEALER. Hover over List help for all filters.")
 
     local applyRules = CreateFrame("Button", nil, panelContent, "UIPanelButtonTemplate")
     applyRules:SetSize(130, 24)
@@ -1687,7 +1806,76 @@ local function CreateOptionsPanel()
     unitNote:SetPoint("LEFT", applyRules, "RIGHT", 12, 0)
     unitNote:SetText("Unit changes apply out of combat.")
 
+    local help = CreateFrame("Button", nil, panelContent, "UIPanelButtonTemplate")
+    help:SetSize(90, 24)
+    help:SetPoint("LEFT", unitNote, "RIGHT", 10, 0)
+    help:SetText("List help")
+    help:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+        GameTooltip:AddLine("Priority and Skip")
+        for _, line in ipairs({
+            "Separate entries with commas. Capitalisation does not matter.",
+            "Priority uses the first matching entry. Skip removes a match.",
+            "Names: Alex, Alex Smith or Alex-Realm if available.",
+            "Class: class:PRIEST or class:PALADIN (use class tokens).",
+            "Group: group:2 selects raid group 2. Parties use group:1.",
+            "Role: role:TANK, role:HEALER, role:DAMAGER or role:NONE.",
+            "Role filters depend on the roles reported by the game.",
+            "For exact order, list names and set Player to Normal.",
+        }) do GameTooltip:AddLine(line, 1, 1, 1) end
+        GameTooltip:Show()
+    end)
+    help:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    local heading = panelContent:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    heading:SetPoint("TOPLEFT", applyRules, "BOTTOMLEFT", 0, -22)
+    heading:SetText("Layout & Sorting")
+    local refreshers = {}
+    local function Choice(key, label, values, x, y, labels)
+        local button = CreateFrame("Button", nil, panelContent, "UIPanelButtonTemplate")
+        button:SetSize(215, 26)
+        button:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", x, y)
+        local function index()
+            for i, value in ipairs(values) do
+                if value == DecursiveForeverDB[key] then return i end
+            end
+            return 1
+        end
+        local function Refresh()
+            button:SetText(label .. ": " .. (labels or values)[index()])
+        end
+        refreshers[#refreshers + 1] = Refresh
+        button:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        button:SetScript("OnClick", function(_, mouse)
+            if InCombatLockdown() then Print("Change layout outside combat.") return end
+            local step = mouse == "RightButton" and -1 or 1
+            DecursiveForeverDB[key] = values[(index() - 1 + step) % #values + 1]
+            if key == "syncDanders" or (key == "perRow" and syncedGrid) or key == "sortMode" or key == "playerPosition" or key == "reverseOrder" then
+                UpdateUnits()
+            else
+                UpdateTileLayout()
+            end
+            Refresh()
+        end)
+    end
+    local counts, gaps = {}, {0}
+    for i = 1, 20 do counts[i], gaps[i + 1] = i, i end
+    Choice("sortMode", "Sort", {"Roster", "Role", "Name", "Raid group"}, 0, -12)
+    Choice("playerPosition", "Player", {"First", "Normal", "Last"}, 225, -12)
+    Choice("vertical", "Fill", {false, true}, 0, -44, {"Across", "Down / up"})
+    Choice("growUp", "Grow", {false, true}, 225, -44, {"Down", "Up"})
+    Choice("perRow", "Tiles per row / column", counts, 0, -76)
+    Choice("spacing", "Gap (px)", gaps, 225, -76)
+    Choice("reverseOrder", "Reverse order", {false, true}, 0, -108, {"Off", "On"})
+    Choice("syncDanders", "Danders Frames sync", {false, true}, 225, -108, {"Off", "Auto"})
+    local tip = panelContent:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    tip:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -144)
+    tip:SetWidth(455)
+    tip:SetJustifyH("LEFT")
+    tip:SetText("Left-click for next, right-click for previous. Changes apply outside combat. Auto follows visible Danders Frames positions when all included players are shown. Skip and spacing still apply. Turn sync off to use manual sorting and layout.")
+
     optionsPanel:SetScript("OnShow", function()
+        for _, refresh in ipairs(refreshers) do refresh() end
         RefreshKeyDropdowns()
         RefreshUnitControls()
         RefreshTileSizeControl()
@@ -1752,7 +1940,7 @@ local function CreateMinimapButton()
                 if InCombatLockdown() then Print("Change visibility outside combat."); return end
                 DecursiveForeverDB.shown = not DecursiveForeverDB.shown
                 container:SetShown(DecursiveForeverDB.shown)
-                grip:SetShown(DecursiveForeverDB.shown)
+                grip:SetShown(DecursiveForeverDB.shown and activeUnitCount > 0)
             end
         end,
         OnTooltipShow = function(tooltip)
@@ -1819,11 +2007,11 @@ local function HandleSlashCommand(message)
     elseif command == "show" then
         DecursiveForeverDB.shown = true
         container:Show()
-        grip:Show()
+        grip:SetShown(activeUnitCount > 0)
     elseif command == "toggle" or command == "" then
         DecursiveForeverDB.shown = not DecursiveForeverDB.shown
         container:SetShown(DecursiveForeverDB.shown)
-        grip:SetShown(DecursiveForeverDB.shown)
+        grip:SetShown(DecursiveForeverDB.shown and activeUnitCount > 0)
     elseif command == "lock" then
         DecursiveForeverDB.locked = true
         Print("Micro-frame group locked.")
@@ -1831,7 +2019,12 @@ local function HandleSlashCommand(message)
         DecursiveForeverDB.locked = false
         Print("Micro-frame group unlocked. Drag the small grip to move it.")
     elseif command == "rescan" then
-        RescanAndApplySpells(true)
+        if InCombatLockdown() then
+            pendingSpellScanAnnouncement = true
+            Print("Spell rescan queued for the end of combat.")
+            return
+        end
+        RescanAndApplySpells(true, true)
     elseif command == "spells" then
         local plan = (rows[1] and rows[1].unit and rows[1].rangeActions) or BuildTileActionPlan()
         for _, choice in ipairs(ACTION_CHOICES) do
@@ -1844,9 +2037,9 @@ local function HandleSlashCommand(message)
         local perRow = tonumber(command:match("^rows%s+(%d+)$"))
         if perRow and perRow >= 1 and perRow <= 20 then
             DecursiveForeverDB.perRow = perRow
-            UpdateTileLayout()
+            if syncedGrid then UpdateUnits() else UpdateTileLayout() end
         else
-            Print("Usage: /df rows 1-20")
+            Print("Usage: /dcf rows 1-20")
         end
     elseif command:match("^spacing%s+") then
         local spacing = tonumber(command:match("^spacing%s+(%d+)$"))
@@ -1854,7 +2047,7 @@ local function HandleSlashCommand(message)
             DecursiveForeverDB.spacing = spacing
             UpdateTileLayout()
         else
-            Print("Usage: /df spacing 0-20")
+            Print("Usage: /dcf spacing 0-20")
         end
     elseif command == "grow up" or command == "grow down" then
         DecursiveForeverDB.growUp = command == "grow up"
@@ -1865,7 +2058,7 @@ local function HandleSlashCommand(message)
             DecursiveForeverDB.alpha = alpha
             container:SetAlpha(alpha)
         else
-            Print("Usage: /df alpha 0.1-1.0")
+            Print("Usage: /dcf alpha 0.1-1.0")
         end
     elseif command:match("^scale%s+") then
         local scale = tonumber(command:match("^scale%s+([%d%.]+)$"))
@@ -1873,14 +2066,15 @@ local function HandleSlashCommand(message)
             DecursiveForeverDB.scale = scale
             container:SetScale(scale)
         else
-            Print("Usage: /df scale 0.6 to 1.5")
+            Print("Usage: /dcf scale 0.6 to 1.5")
         end
     else
-        Print("Commands: /df toggle, /df options, /df spells, /df rescan, /df spell <type> <name>, /df rows, /df spacing, /df grow up|down, /df alpha, /df scale, /df lock, /df unlock")
+        Print("Commands: /dcf toggle, /dcf options, /dcf spells, /dcf rescan, /dcf spell <type> <name>, /dcf rows, /dcf spacing, /dcf grow up|down, /dcf alpha, /dcf scale, /dcf lock, /dcf unlock")
     end
 end
 
-SLASH_DECURSIVEFOREVER1 = "/df"
+SLASH_DECURSIVEFOREVER1 = "/dcf"
+SLASH_DECURSIVEFOREVER2 = "/decursiveforever"
 SlashCmdList.DECURSIVEFOREVER = HandleSlashCommand
 
 -- Merge events in the same frame, applying secure changes only after lockdown.
@@ -1901,10 +2095,25 @@ local function ScheduleUpdate(scan, units)
     end)
 end
 
+-- Headers can settle after the roster event. Coalesce a single delayed read.
+local syncPending
+local function QueueDandersSync()
+    if syncPending or not initialized or not DecursiveForeverDB.syncDanders
+        or not DandersFrames_GetAllFrames or InCombatLockdown() then return end
+    syncPending = true
+    C_Timer.After(0.25, function()
+        syncPending = false
+        if DecursiveForeverDB.syncDanders then ScheduleUpdate(false, true) end
+    end)
+end
+
 local startAfterCombat = false
 local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("ADDON_LOADED")
 eventFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
+if C_EventUtils and C_EventUtils.IsEventValid and C_EventUtils.IsEventValid("PLAYER_ROLES_ASSIGNED") then
+    eventFrame:RegisterEvent("PLAYER_ROLES_ASSIGNED")
+end
 eventFrame:RegisterEvent("PLAYER_FOCUS_CHANGED")
 eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -1946,6 +2155,24 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
         if not framesOK then
             Print("The dispel tiles could not be created: " .. tostring(framesError))
         end
+        if framesOK and type(DandersFrames) == "table" then
+            -- Unit callbacks alone miss orientation and visibility changes.
+            if type(hooksecurefunc) == "function" then
+                for _, method in ipairs({"SetPartyOrientation", "SetRaidOrientation",
+                    "UpdatePartyHeaderLayout", "UpdateRaidHeaderLayout", "UpdateRaidLayout_Now",
+                    "UpdateHeaderVisibility", "UpdateRaidHeaderVisibility"}) do
+                    if type(DandersFrames[method]) == "function" then
+                        pcall(hooksecurefunc, DandersFrames, method, QueueDandersSync)
+                    end
+                end
+            end
+            if type(DandersFrames.RegisterCallback) == "function" then
+                for _, name in ipairs({"OnFramesSorted", "OnProfileChanged", "OnTestModeChanged"}) do
+                    pcall(DandersFrames.RegisterCallback, eventFrame, name, QueueDandersSync)
+                end
+            end
+            QueueDandersSync()
+        end
         local optionsOK, optionsError = pcall(CreateOptionsPanel)
         if not optionsOK then
             Print("The options panel could not be created: " .. tostring(optionsError))
@@ -1960,8 +2187,10 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1)
         if initialized then QueueRangeRestrictionRefresh() end
     elseif event == "PLAYER_REGEN_ENABLED" or event == "PLAYER_ENTERING_WORLD" then
         ScheduleUpdate(true, true)
-    elseif event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_FOCUS_CHANGED" then
+        QueueDandersSync()
+    elseif event == "PLAYER_ROLES_ASSIGNED" or event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_FOCUS_CHANGED" then
         ScheduleUpdate(false, true)
+        QueueDandersSync()
     elseif event == "UNIT_HEALTH" and arg1 == "pet" then
         if not InCombatLockdown() and (UnitExists("pet") and UnitIsDead("pet") or false) ~= lastPetDead then
             ScheduleUpdate(true, false)

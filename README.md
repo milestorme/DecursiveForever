@@ -35,23 +35,23 @@ Each type can be assigned to left, right, or middle click with Shift, Ctrl, or A
 
 ## Unit controls
 
-In the same options panel, enable or disable friendly pets and your friendly focus target. Use the priority and skip fields to manage which tiles appear and in what order. Enter comma-separated names or selectors such as `class:PRIEST`, `group:2`, or `role:TANK`. Prioritized matches appear first (the player stays first); skipped matches are omitted. Tile size, unit, and secure-click changes apply out of combat.
+In the same options panel, enable or disable friendly pets and your friendly focus target. Use the priority and skip fields to manage which tiles appear and in what order. Enter comma-separated names or selectors such as `class:PRIEST`, `group:2`, or `role:TANK`. Prioritized matches appear first (the player stays first by default); skipped matches are omitted. Tile size, unit, and secure-click changes apply out of combat.
 
 The addon supports dispelling in combat and battlegrounds. When the client restricts access to aura details, the native aura container uses the character-specific dispel-category filter and the addon avoids reading protected values or hooking protected aura buttons. Range-only markers may also appear on unaffected units when aura details are unavailable. Outside combat a friendly cure requires a matching debuff when the aura list is readable. Secure click bindings are configured outside combat; confirmed empty or out-of-range click suppression is also limited to outside combat. Current Forever sound coverage uses known curse spell IDs; Magic, Poison, Disease, and Bleed sound coverage still needs verified spell-ID lists. Tiles cannot safely be hidden dynamically from protected aura state; Blizzard's aura container displays the dispellable aura icon when present. Enemy Magic and Charmed spells are recognized and mapped, but their situation-specific indicators and filtering are not part of this prototype.
 
 ## Commands
 
-- `/df` or `/df toggle` — show or hide the dispel tiles.
-- `/df options` — open the addon options.
-- `/df spells` — print the current cure assignments.
-- `/df rescan` — rescan the spellbook.
-- `/df spell <type> <spell name>` — select a known, registered cure for its supported category, for example `/df spell DISEASE Purify`. Use `/df spell DISEASE reset` to restore automatic selection.
-- `/df rows 1-20` — set the number of tiles per row.
-- `/df spacing 0-20` — set the gap between tiles.
-- `/df grow up` or `/df grow down` — choose grid growth direction.
-- `/df scale 0.6-1.5` — set the tile group scale.
-- `/df alpha 0.1-1.0` — set the tile group opacity.
-- `/df lock` or `/df unlock` — lock or unlock the movable grip.
+- `/dcf` or `/dcf toggle` — show or hide the dispel tiles.
+- `/dcf options` — open the addon options.
+- `/dcf spells` — print the current cure assignments.
+- `/dcf rescan` — rescan the spellbook.
+- `/dcf spell <type> <spell name>` — select a known, registered cure for its supported category, for example `/dcf spell DISEASE Purify`. Use `/dcf spell DISEASE reset` to restore automatic selection.
+- `/dcf rows 1-20` — set the number of tiles per row or column.
+- `/dcf spacing 0-20` — set the gap between tiles.
+- `/dcf grow up` or `/dcf grow down` — choose grid growth direction.
+- `/dcf scale 0.6-1.5` — set the tile group scale.
+- `/dcf alpha 0.1-1.0` — set the tile group opacity.
+- `/dcf lock` or `/dcf unlock` — lock or unlock the movable grip.
 
 ## Install
 
@@ -68,4 +68,14 @@ The addon supports dispelling in combat and battlegrounds. When the client restr
 - `Sounds/CurseAuraSpellIDs.lua` — spell IDs used by Blizzard's aura sound registrations.
 - `Sounds/Decursive-GPLv3-LICENSE.txt` — license for the bundled alert sound and derived spell list.
 
-This release is **0.1.8**. It is an early WoW Forever-specific prototype. Sound alerts currently cover known curse aura IDs only; the broader Decursive feature set, including complete Magic, Poison, Disease, and Bleed alert coverage, profiles, custom affliction filters, history, and localization, is not included.
+This release is **0.1.9**. It is an early WoW Forever-specific prototype. Sound alerts currently cover known curse aura IDs only; the broader Decursive feature set, including complete Magic, Poison, Disease, and Bleed alert coverage, profiles, custom affliction filters, history, and localization, is not included.
+
+## Matching party frames
+
+Open `/dcf options` or `/decursiveforever options`. The old `/df` shortcut is free for Danders Frames. Scroll to Layout & Sorting outside combat. Left-click to advance a setting or right-click to go back.
+
+**Danders Frames sync** defaults to Auto. With Danders Frames 6.3.0 installed, tiles follow visible player positions after sorting, roster and profile changes. Combat changes wait until combat ends. Tile size, gap and window position remain independent. Skip still applies. Pets and friendly focus extras follow the player grid. If any included player is missing or the layout is unavailable, manual settings take over. Pinned duplicates are ignored. The grid compresses empty rows and columns.
+
+Turn sync Off for manual sorting, priority and growth settings. For a vertical party, choose Fill Down / up, Grow Down, 5 tiles per column and Player Normal. Turn off pets and focus. Clear both lists and click Apply unit lists. Choose Role for tank, healer, damage, then unassigned, or Roster for game order. Role sorting depends on assigned roles. Name and Raid group are also available. This is a manual match.
+
+For a fixed group, enter names in frame order in Priority, including your own. Use commas. The first matching rule wins, then the chosen sort breaks ties, then roster order. Skip removes matches even if prioritised. Reverse flips the order except for a pinned player. Hover over List help for examples.
